@@ -1,0 +1,11 @@
+"""python -m rowify            opens the app
+python -m rowify FILE -o OUT  converts from the command line"""
+
+import sys
+
+if len(sys.argv) > 1:
+    from .cli import main
+else:
+    from .app import main
+
+raise SystemExit(main())

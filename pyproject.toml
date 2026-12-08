@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rowify"
+version = "1.0.0"
+description = "Turn messy text about people (Arabic or English) into a clean table, and save it as Excel, CSV, JSON, HTML or PDF."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "openpyxl>=3.1.5",
+    "python-docx>=1.2",
+    "pypdf>=7.3",  # recent releases cap how much a malformed PDF may unpack
+    "PySide6>=6.10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+rowify = "rowify.cli:main"
+
+[project.gui-scripts]
+rowify-app = "rowify.app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rowify"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# Word lists and the style sheet are data, not logic.
+"src/rowify/core/extract.py" = ["E501"]
+"src/rowify/core/fields.py" = ["E501"]
+"src/rowify/ui/theme.py" = ["E501"]

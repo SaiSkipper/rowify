@@ -1,0 +1,643 @@
+"""Read people out of text: labelled lines ("الاسم: أحمد"), free sentences ("اسمي سارة وعمري 30"),
+comma lists ("John, 30, teacher") and pasted tables (CSV, tab-separated, Markdown).
+
+The main entry point is ``extract(text) -> Table``. Everything here is plain Python with
+bounded patterns (no regex can run away on hostile input) and a cap on input size.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import date
+
+from . import fields
+from .dates import parse_date
+from .fields import looks_like_job, marital_of, normalize, split_list, tidy_name
+from .places import place_kind
+from .table import Person, Table, build_columns, check
+from .text import any_of, clean, fold, has_latin, is_arabic
+
+MAX_PEOPLE = 10_000
+MULTI = {"hobbies", "notes"}  # fields that collect several values instead of starting a new person
+_TRIM = " \t.,،;؛:!?؟\"'«»()[]{}-–—*•"
+
+# ------------------------------------------------------------------ line shapes
+_SEPARATOR = re.compile(r"^[\s\-=_*~#.•·]{3,}$")
+_BULLET = re.compile(r"^(?:[-*•·▪►✓✔–]\s?|\(?\d{1,3}[.)](?!\d)\s?|\d{1,3}\s?[-–](?=\s)\s?)")  # "- ", "1. ", "2) ", "3- "
+_PAIR = re.compile(r"^([^:：=]{1,40}?)\s?[:：=]\s?(.*)$")
+_DASH_PAIR = re.compile(r"^([^\-–—]{1,40}?)\s[-–—]\s(.+)$")
+_SPLIT_PAIRS = re.compile(  # "Name: Ali, Age: 30" and "...two kids. Hobbies: chess": a new label after a comma or a full stop
+    r"\s?[,،;؛|]\s?(?=[^,،;؛|:：=]{1,40}[:：=])|(?<=[.!?؟])\s(?=[^,،;؛|:：=.!?؟]{1,40}[:：=])"
+)
+_SENTENCE_END = re.compile(r"[.!?؟؛;\n()\[\]\"«»|]")
+_CLAUSE_END = re.compile(r"[,،.!?؟؛;\n()\[\]\"«»|:]")
+_PARTS = re.compile(r"\s?[,،;؛|]\s?|\s[-–—]\s")
+_ONE_WORD_FIELDS = {"email", "phone", "age", "gender"}  # values that never hold a comma
+_NOT_LABELS = {"http", "https", "ftp", "mailto", "www", "file"}
+
+# ------------------------------------------------------------------ word lists
+_AR = {
+    "name": ["اسمي", "إسمي", "اسمه", "اسمها", "بسمي"],
+    "age": ["عمري", "عمره", "عمرها", "بعمر", "العمر"],  # not "عمر": it's also the name Omar
+    "birth": ["مواليد", "تاريخ ميلادي", "تاريخ ميلاده", "تاريخ ميلادها", "ميلادي", "تولد", "تولدت", "مولود",
+              "مولودة", "ولدت", "انولدت", "ولد"],
+    "job": ["أعمل", "اعمل", "شغال", "شغالة", "بشتغل", "بيشتغل", "بتشتغل", "يشتغل", "تشتغل", "اشتغل", "أشتغل", "يعمل", "تعمل",
+            "وظيفتي", "وظيفته", "وظيفتها", "مهنتي", "مهنته", "مهنتها", "شغلي", "شغله", "شغلها", "شغلتي"],
+    "hobbies": ["هواياتي", "هوايتي", "هواياته", "هوايته", "هواياتها", "هوايتها", "بحب", "أحب", "احب", "يحب",
+                "تحب", "بيحب", "بتحب", "أهوى", "يهوى", "تهوى", "يعشق", "تعشق", "بعشق", "أعشق", "بموت في",
+                "يستمتع", "تستمتع", "بستمتع", "أستمتع"],
+    "city": ["ساكن", "ساكنة", "أسكن", "بسكن", "يسكن", "تسكن", "بيسكن", "بتسكن", "مقيم", "مقيمة", "أقيم",
+             "عايش", "عايشة", "أعيش", "يعيش", "تعيش", "من سكان", "من مدينة"],
+    "nationality": ["جنسيتي", "جنسيته", "جنسيتها"],
+    "education": ["خريج", "خريجة", "متخرج", "متخرجة", "درست", "بدرس", "أدرس", "يدرس", "تدرس", "تخصصي",
+                  "تخصصه", "تخصصها", "حاصل على", "حاصلة على"],
+}
+_FEMININE_HINTS = ["اسمها", "عمرها", "تعمل", "تشتغل", "بتشتغل", "وظيفتها", "مهنتها", "شغلها", "تسكن", "بتسكن",
+                   "ساكنة", "مقيمة", "عايشة", "تعيش", "هواياتها", "هوايتها", "تحب", "بتحب", "مولودة", "تولدت",
+                   "خريجة", "متخرجة", "تدرس", "جنسيتها", "she", "she's", "her"]
+_PRONOUNS = ["أنا", "انا", "هو", "هي", "إحنا", "i", "i'm", "im", "he", "she", "he's", "she's", "my", "his", "her",
+             "we", "they", "you"]
+_CONNECTORS = ["و", "في", "فى", "من", "على", "عند", "مع", "الى", "إلى", "لكن", "بس", "كمان", "ايضا", "أيضا",
+               "حاليا", "حالياً", "وأنا", "and", "but", "who", "which", "that", "at", "in", "for", "with", "from",
+               "is", "am", "are", "was", "were", "have", "has", "since", "also", "currently", "aged", "born", "age",
+               "lives", "living", "works", "working", "likes", "loves", "enjoys", "years", "year", "old", "سنة",
+               "سنه", "عام", "سنين", "سنوات", "the", "a", "an", "to", "of", "on", "as", "by", "or", "so", "now"]
+_GREETINGS = ["مرحبا", "مرحباً", "اهلا", "أهلا", "اهلين", "السلام", "عليكم", "صباح", "مساء", "الخير", "النور",
+              "hello", "hi", "hey", "dear", "greetings", "welcome", "كمان", "بدي", "يعني", "طيب", "this", "these",
+              "today", "here", "there", "everyone", "اليوم", "هنا", "هذا", "هذه", "هاد", "هاي", "شخص", "person",
+              "معك", "معكم", "معاك", "معكي", "حضرتك"]
+
+_MARITAL_WORDS = [w for m, f in fields._MARITAL_WORDS.values() for w in m + f]
+_TRIGGER_WORDS = [w for words in _AR.values() for w in words] + _MARITAL_WORDS
+
+_NEGATIONS = ["غير", "مش", "مو", "ليس", "لست", "لسا", "لسه", "مانيش", "not", "never"]
+_LIST_STOP = frozenset(fold(w) for w in _TRIGGER_WORDS + _PRONOUNS + _NEGATIONS + ["but", "لكن", "بس", "since", "who"])
+_STOP = frozenset(fold(w) for w in _TRIGGER_WORDS + _PRONOUNS + _CONNECTORS + _NEGATIONS)
+_NOT_NAMES = [  # words that follow "I'm" with a capital letter but aren't names
+    "Jordanian", "Syrian", "Palestinian", "Egyptian", "Lebanese", "Iraqi", "Saudi", "Emirati", "Kuwaiti", "Qatari",
+    "Bahraini", "Omani", "Yemeni", "Moroccan", "Tunisian", "Algerian", "Libyan", "Sudanese", "Arab", "American",
+    "British", "English", "French", "German", "Italian", "Spanish", "Turkish", "Canadian", "Indian", "Pakistani",
+    "Muslim", "Sorry", "Fine", "Good", "Happy", "Sad", "Here", "Ready", "Back", "Not", "So", "Very", "Also", "Still",
+    "Just", "Currently", "Really", "Glad", "Excited", "Interested", "Looking", "Working", "Living", "Going",
+]
+_TITLES = frozenset(fold(w) for w in ["dr", "mr", "mrs", "ms", "miss", "prof", "eng", "sir", "د", "الدكتور", "الدكتورة",
+    "دكتور", "دكتورة", "الأستاذ", "الأستاذة", "أستاذ", "أستاذة", "استاذ", "استاذة", "المهندس", "المهندسة", "م", "السيد", "السيدة",
+    "الآنسة", "الحاج", "الحاجة", "الشيخ"])
+_GREETING_WORDS = frozenset(fold(w) for w in _GREETINGS)
+_NAME_REJECT = _STOP | frozenset(fold(w) for w in _GREETINGS + _NOT_NAMES) | fields.JOBS_FOLDED
+
+_PRE = r"(?<!\w)و?"  # an Arabic trigger may carry a leading "and" (وعمري)
+_FEMININE = re.compile(_PRE + any_of(_FEMININE_HINTS) + r"(?!\w)", re.I)
+
+
+def _ar(key: str, after: str = "") -> str:
+    return _PRE + any_of(_AR[key]) + r"(?!\w)" + after
+
+
+# ------------------------------------------------------------------ patterns
+_AGE = [
+    re.compile(_ar("age", r"\s?:?\s?(?:هو\s|هي\s)?(\d{1,3})(?!\d)"), re.I),
+    re.compile(r"\b(\d{1,3})[\s-]?(?:years?|yrs?)[\s-]?old\b", re.I),
+    re.compile(r"\b(\d{1,3})\s?y/?o\b", re.I),
+    re.compile(r"\bage[ds]?\s?:?\s?(?:is\s|of\s)?(\d{1,3})\b", re.I),
+    re.compile(r"\b(?:i'?m|i am|he'?s|she'?s|he is|she is|is)\s(\d{1,3})\b(?=\s?(?:years?\b|yrs?\b|y/?o\b|$|[,.;،]|and\b|و))", re.I),
+    re.compile(r"(?<![\d\w])(\d{1,3})\s?(?:سنة|سنه|سنين|سنوات|عام|عاما|عامًا)(?!\w)"),
+    re.compile(r"(?<=\S)\s?\((\d{1,3})(?:\s?(?:years?|yrs?|y/?o|سنة|سنه))?\)", re.I),  # "Emily Chen (41)"
+]
+_AGE_NOT_BEFORE = re.compile(r"(?:خبرة|خبره|منذ|من|لمدة|مدة|قبل|بعد|كل|أكثر|اكثر|خلال|حوالي)\s?$")
+_BIRTH = [
+    re.compile(_ar("birth", r"(?:\s(?:في|فى|سنة|سنه|عام|بتاريخ|يوم|بسنة|بعام))?\s?:?"), re.I),
+    re.compile(r"\b(?:born(?:\s(?:on|in))?|date of birth|birth ?date|d\.?o\.?b\.?|birthday(?:\s(?:is|on))?)\s?:?", re.I),
+]
+_NAME = [
+    re.compile(_ar("name", r"(?:\s(?:هو|هي))?\s?:?\s?"), re.I),
+    re.compile(r"\b(?:my name is|my name's|name is|i am called|i'?m called)\s", re.I),
+]
+_NAME_CAPS = re.compile(  # "I'm John", "He is Michael Brown", "call me Sam": a capital letter is required
+    r"\b(?:I'?m|I am|i'm|i am|Im|[Hh]e is|[Ss]he is|[Hh]e's|[Ss]he's|[Tt]his is|[Mm]eet|[Cc]all me|"
+    r"[Tt]hey call me)\s(?=[A-Z][a-z])"
+)
+_ANA = re.compile(r"(?<!\w)و?(أنا|انا|هو|هي)\s(?!من\s)")  # "أنا أحمد" (a name) or "أنا مهندس" (a job)
+_JOB = [
+    re.compile(_ar("job", r"(?:\s(?:هو|هي|كـ|في مجال|بمجال|في|فى|بوظيفة|بوظيفه))?\s?:?\s?"), re.I),
+    re.compile(r"\b(?:i work as|works as|working as|work as|i'?m working as|employed as|job is|occupation is|profession is)\s(?:an?\s|the\s)?", re.I),
+]
+_JOB_A = re.compile(r"\b(?:i'?m|i am|he'?s|she'?s|he is|she is)\s(?:an?\s)", re.I)  # "I'm a teacher" if it reads like a job
+_HOBBIES = [
+    re.compile(_ar("hobbies", r"(?:\s(?:هي|هو))?\s?:?\s?"), re.I),
+    re.compile(
+        r"\b(?:my hobbies (?:are|include)|my hobby is|hobbies (?:are|include)|i (?:really )?(?:like|love|enjoy)|"
+        r"(?:he|she|and|also) (?:really )?(?:likes|loves|enjoys)|(?<=[,،] )(?:likes|loves|enjoys)|in (?:my|his|her) (?:free|spare) time,? (?:i|he|she)"
+        r"(?: (?:like|likes|love|loves|enjoy|enjoys))?)\s",
+        re.I,
+    ),
+]
+_CITY = [
+    re.compile(_ar("city", r"(?:\s(?:في|فى|حاليا|حالياً))?\s?"), re.I),
+    re.compile(r"(?<!\w)(?:أنا|انا|هو|هي|أصلي|اصلي|أصله|اصله|أصلها|اصلها)\s(?:من|مِن)\s"),
+    re.compile(r"\b(?:i live in|i'?m living in|lives in|living in|based in|i'?m from|i am from|he'?s from|she'?s from|"
+               r"he is from|she is from|comes from|come from|resides in|reside in)\s(?:the\s)?", re.I),
+]
+_NATIONALITY = [re.compile(_ar("nationality", r"\s?:?\s?"), re.I), re.compile(r"\bnationality is\s", re.I)]
+_EDUCATION = [
+    re.compile(_ar("education", r"(?:\s(?:من|في|فى|هو|هي))?\s?"), re.I),
+    re.compile(r"\b(?:graduated (?:in|from|with)|studied|studying|i study|majoring in|major in|degree in|"
+               r"bachelor'?s?(?: degree)? in|master'?s?(?: degree)? in|phd in)\s(?:an?\s|the\s)?", re.I),
+]
+_EMAIL = re.compile(r"[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,6}")
+_PHONE = re.compile(r"(?<![\w+])(\+?\d[\d \-().]{5,18}\d)(?![\w])")
+_DATE_LIKE = re.compile(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}")
+_CITY_B = ("بيروت", "بغداد", "بنغازي", "بيت", "بريطانيا", "بلجيكا", "برلين", "باريس", "بكين", "بورسعيد", "بنها",
+           "بعلبك", "باكستان", "بلغاريا", "بولندا", "بنما", "بوسطن", "بورصة", "بيرزيت", "بانكوك")
+
+
+# ------------------------------------------------------------------ taking words after a trigger
+def _take(rest: str, stop: frozenset[str], max_words: int, end: re.Pattern[str] = _CLAUSE_END) -> str:
+    """Words after a trigger, up to punctuation, a stop word, a number or ``max_words``."""
+    if m := end.search(rest):
+        rest = rest[: m.start()]
+    words: list[str] = []
+    for word in rest.split():
+        folded = fold(word.strip(_TRIM))
+        if not folded or folded in stop or (folded[0] == "و" and len(folded) > 2 and folded[1:] in stop):
+            break
+        if any(ch.isdigit() for ch in word):
+            break
+        words.append(word)
+        if len(words) == max_words:
+            break
+    return " ".join(words).strip(_TRIM)
+
+
+def _valid_name(text: str, need_capitals: bool) -> str | None:
+    words = text.split()
+    if not 1 <= len(words) <= 4 or len(text) > 60:
+        return None
+    if len(words) == 1 and len(words[0]) < 2:  # "E" left over from "E-mail" is not a name
+        return None
+    for word in words:
+        folded = fold(word)
+        if folded in _NAME_REJECT or any(ch.isdigit() for ch in word) or len(folded) < 2 and not has_latin(word):
+            return None
+        if need_capitals and has_latin(word) and not word[0].isupper():
+            return None
+    if need_capitals and fold(words[0]).startswith("ال") and len(words) == 1:
+        return None  # a guessed one-word Arabic "name" with ال is almost always a noun ("التعلم")
+    return tidy_name(text)
+
+
+def _strip_ka(phrase: str) -> str:
+    """ "كمهندس" -> "مهندس", "كالمعلم" -> "المعلم" (Arabic "as a"); "كاتب" stays."""
+    words = phrase.split()
+    if words and words[0].startswith("ك") and len(words[0]) > 4 and (words[0][1] == "م" or words[0][1:3] == "ال"):
+        words[0] = words[0][1:]
+    return " ".join(words)
+
+
+def _strip_b(phrase: str) -> str:
+    """ "بعمان" -> "عمان" (Arabic "in"), unless the place itself starts with ب (بيروت)."""
+    words = phrase.split()
+    if words and words[0].startswith("ب") and len(words[0]) > 3 and not words[0].startswith(_CITY_B):
+        words[0] = words[0][1:]
+    return " ".join(words)
+
+
+# ------------------------------------------------------------------ free text
+@dataclass
+class _Found:
+    values: dict[str, fields.Parsed] = field(default_factory=dict)
+    first_hit: int | None = None  # where the earliest trigger starts: text before it may be a name
+
+    def put(self, key: str, parsed: fields.Parsed | None, at: int) -> None:
+        if parsed is None or key in self.values:
+            return
+        self.values[key] = parsed
+        self.first_hit = at if self.first_hit is None else min(self.first_hit, at)
+
+
+def _search_all(patterns: list[re.Pattern[str]], text: str, take: Callable[[re.Match[str]], fields.Parsed | None],
+                found: _Found, key: str) -> None:
+    for pattern in patterns:
+        for tries, m in enumerate(pattern.finditer(text)):
+            if tries == 20:  # bounded work even on a line full of trigger words
+                break
+            parsed = take(m)
+            if parsed is not None:
+                found.put(key, parsed, m.start())
+                return
+
+
+def _free(text: str) -> _Found:
+    """Every field a sentence gives away. The first value for a field wins."""
+    found = _Found()
+
+    def after(m: re.Match[str]) -> str:
+        return text[m.end():]
+
+    # name
+    _search_all(_NAME, text, lambda m: _as_name(_take(after(m), _STOP, 4), False), found, "name")
+    _search_all([_NAME_CAPS], text, lambda m: _as_name(_take(after(m), _STOP, 4), True), found, "name")
+
+    # age
+    def age(m: re.Match[str]) -> fields.Parsed | None:
+        if _AGE_NOT_BEFORE.search(text[max(0, m.start() - 12): m.start()]):
+            return None
+        value = int(m[1])
+        return fields.Parsed(value) if 0 < value <= 120 else None
+
+    _search_all(_AGE, text, age, found, "age")
+
+    # birth date (within the same sentence)
+    def birth(m: re.Match[str]) -> fields.Parsed | None:
+        rest = after(m)
+        if end := _SENTENCE_END.search(rest):
+            rest = rest[: end.start()]
+        when = parse_date(rest[:40])
+        return fields.Parsed(when) if when else None
+
+    _search_all(_BIRTH, text, birth, found, "birth_date")
+
+    # marital status
+    if m := fields.MARITAL_RE.search(text):
+        status = marital_of(m[0])
+        if status:
+            found.put("marital_status", fields.Parsed(status[0], feminine=status[1]), m.start())
+
+    # job
+    _search_all(_JOB, text, lambda m: _phrase(_strip_ka(_take(after(m), _STOP, 4))), found, "job")
+    _search_all([_JOB_A], text, lambda m: _job_only(_take(after(m), _STOP, 4)), found, "job")
+
+    # "أنا أحمد" is a name, "أنا مهندس" a job
+    for m in _ANA.finditer(text):
+        phrase = _take(after(m), _STOP, 4)
+        if not phrase:
+            continue
+        if looks_like_job(phrase.split()[0]) or looks_like_job(phrase):
+            found.put("job", fields.Parsed(phrase), m.start())
+        elif m[1] in ("أنا", "انا") and (name := _valid_name(phrase, need_capitals=True)):
+            found.put("name", fields.Parsed(name), m.start())  # only "I am ...": "هو ..." is too often not a name
+        break
+
+    # hobbies
+    def hobbies(m: re.Match[str]) -> fields.Parsed | None:
+        items = split_list(_strip_b(_take(after(m), _LIST_STOP, 20, _SENTENCE_END)))
+        items = [re.sub(r"^to\s(?=\w)", "", item, flags=re.I) for item in items]  # "I like to read" -> "read"
+        return fields.Parsed(items) if items else None
+
+    _search_all(_HOBBIES, text, hobbies, found, "hobbies")
+
+    # where they live, nationality, education
+    _search_all(_CITY, text, lambda m: _phrase(_strip_b(_take(after(m), _STOP, 3))), found, "city")
+    if "city" in found.values and place_kind(str(found.values["city"].value)) == "country":  # "أنا من الأردن"
+        found.values.setdefault("country", found.values.pop("city"))
+    _known_place(text, found)
+    _search_all(_NATIONALITY, text, lambda m: _phrase(_take(after(m), _STOP, 2)), found, "nationality")
+    _search_all(_EDUCATION, text, lambda m: _phrase(_take(after(m), _STOP - {fold("في"), "in"}, 6)), found, "education")
+
+    # contact details anywhere
+    if m := _EMAIL.search(text):
+        found.put("email", fields.Parsed(m[0].lower()), m.start())
+    for m in _PHONE.finditer(text):
+        if parsed := _as_phone(m[1]):
+            found.put("phone", parsed, m.start())
+            break
+
+    if found.values and _FEMININE.search(text):
+        found.values.setdefault("_feminine", fields.Parsed(True))
+    return found
+
+
+_PLACE_AFTER = re.compile(r"(?<!\w)(?:from|in|من|مِن|في|فى)\s(?=\S)", re.I)
+
+
+def _known_place(text: str, found: _Found) -> None:
+    """ "من الرياض", "ساكنة بعمّان", "a developer from Pune", "a teacher in Lyon": a well-known place after
+    "from / in". Only places on the list count, so "from home" or "in Marketing" are never taken for a city."""
+    for tries, m in enumerate(_PLACE_AFTER.finditer(text)):
+        if tries == 30 or ("city" in found.values and "country" in found.values):
+            return
+        words = [w.strip(_TRIM) for w in text[m.end():].split()[:3]]
+        for size in (3, 2, 1):
+            phrase = " ".join(words[:size])
+            if len(words) >= size and (kind := place_kind(phrase)):
+                found.put(kind, fields.Parsed(phrase), m.start())
+                break
+
+
+def _as_name(phrase: str, need_capitals: bool) -> fields.Parsed | None:
+    name = _valid_name(phrase, need_capitals)
+    return fields.Parsed(name) if name else None
+
+
+def _phrase(phrase: str) -> fields.Parsed | None:
+    phrase = phrase.strip(_TRIM)
+    return fields.Parsed(phrase) if phrase else None
+
+
+def _job_only(phrase: str) -> fields.Parsed | None:
+    return fields.Parsed(phrase) if phrase and looks_like_job(phrase) else None
+
+
+def _as_phone(candidate: str) -> fields.Parsed | None:
+    candidate = candidate.strip()
+    if _DATE_LIKE.fullmatch(candidate):
+        return None
+    digits = re.sub(r"\D", "", candidate)
+    if len(digits) > 15 or len(digits) < 7:
+        return None
+    if len(digits) < 9 and not candidate.startswith(("+", "0")):
+        return None
+    return normalize("phone", candidate)
+
+
+_MAX_PARTS = 24  # a line with more pieces than this is a list or a table row, not one description
+
+
+def _segments(line: str, found: _Found) -> None:
+    """ "أحمد، 25، مهندس، متزوج": short comma-separated parts that are a value on their own."""
+    parts = [p.strip(_TRIM) for p in _PARTS.split(line, maxsplit=_MAX_PARTS)][:_MAX_PARTS]
+    parts = [re.sub(r"^(?:و|and\s)", "", p) if len(p) > 3 else p for p in parts]
+    if len([p for p in parts if p]) < 2:
+        return
+    for part in parts:
+        part = re.split(r"[.!?؟]\s", part, maxsplit=1)[0].strip(_TRIM)  # "a developer from Pune. Single." -> first sentence
+        part = re.sub(r"^(?:an?|the)\s", "", part, flags=re.I)  # "a software developer" -> "software developer"
+        if not part:
+            continue
+        folded = fold(part)
+        if re.fullmatch(r"\d{1,3}", part) and 0 < int(part) <= 120:
+            found.put("age", fields.Parsed(int(part)), len(line))
+        elif len(part) <= 30 and (_DATE_LIKE.fullmatch(part) or re.fullmatch(r"(?:19|20)\d{2}", part) or
+                                  (re.search(r"\d{4}", part) and re.search(r"[^\W\d_]{3,}", part))):
+            if when := parse_date(part):
+                found.put("birth_date", fields.Parsed(when), len(line))
+        elif folded in ("ذكر", "انثي", "male", "female"):
+            found.put("gender", normalize("gender", part), len(line))
+        elif len(part.split()) <= 3 and (status := marital_of(part)):
+            found.put("marital_status", fields.Parsed(status[0], feminine=status[1]), len(line))
+        elif kind := place_kind(part):  # "Emily Chen (41), dentist, married, Boston"
+            found.put(kind, fields.Parsed(part), len(line))
+        else:
+            job = re.split(r"\s(?:from|in|at|based in|من|في|فى)\s", part, maxsplit=1, flags=re.I)[0]  # "developer from Pune"
+            if len(job.split()) <= 4 and looks_like_job(job):
+                found.put("job", fields.Parsed(job), len(line))
+
+
+def _name_at_start(line: str, found: _Found) -> None:
+    """ "سارة عمرها 30 سنة" / "John Smith, 30, teacher": the words before the first clue are the name."""
+    if "name" in found.values or not found.values:
+        return
+    cut = len(line)
+    if found.first_hit is not None:
+        cut = found.first_hit
+    if m := re.search(r"[,،(:\-–—]|\s(?:is|was|هو|هي)\s", line[:cut]):
+        cut = m.start()
+    words = line[:cut].strip(_TRIM).split()
+    # "الطالبة رزان أحمد", "المهندس سامي", "Dr. Ali": a title or job in front of the name
+    while len(words) > 1 and (fold(words[0].strip(".")) in _TITLES | _GREETING_WORDS or looks_like_job(fold(words[0]).removeprefix("ال"))):
+        title = words.pop(0)
+        if fold(title.strip(".")) not in _TITLES | _GREETING_WORDS:
+            found.put("job", fields.Parsed(title.removeprefix("ال")), 0)
+    if name := _valid_name(" ".join(words), need_capitals=True):
+        found.values["name"] = fields.Parsed(name)
+
+
+# ------------------------------------------------------------------ labelled lines
+def _custom_label(label: str) -> str | None:
+    label = " ".join(label.strip(_TRIM).split())
+    if not label or len(label) > 30 or len(label.split()) > 4 or any(ch.isdigit() for ch in label):
+        return None
+    if fold(label) in _NOT_LABELS or not re.search(r"[^\W\d_]", label):
+        return None
+    return label
+
+
+def _items(line: str) -> list[tuple[str | None, str]]:
+    """Split a line into (field key or custom label, value) pairs, and (None, text) for free text."""
+    out: list[tuple[str | None, str]] = []
+    for piece in _SPLIT_PAIRS.split(line):
+        if m := _PAIR.match(piece):
+            key = fields.match_label(m[1])
+            if key is None and (custom := _custom_label(m[1])) and not _free(m[2]).values:
+                key = custom
+            if key is not None and not m[2].startswith("//"):
+                value, rest = m[2].strip(), ""
+                if key in _ONE_WORD_FIELDS and (cut := re.search(r"\s?[,،;؛]\s?", value)):
+                    value, rest = value[: cut.start()], value[cut.end():]  # "Email: a@b.com, phone +34 ..."
+                out.append((key, value))
+                if rest.strip():
+                    out.append((None, rest))
+                continue
+        if (m := _DASH_PAIR.match(piece)) and (key := fields.match_label(m[1])):
+            out.append((key, m[2].strip()))
+            continue
+        out.append((None, piece))
+    return out
+
+
+def _parse(key: str, value: str) -> fields.Parsed | None:
+    return normalize(key, value) if key in fields.BY_KEY else (fields.Parsed(value[:500]) if value.strip() else None)
+
+
+# ------------------------------------------------------------------ putting people together
+@dataclass
+class _Builder:
+    people: list[Person] = field(default_factory=list)
+    current: Person = field(default_factory=Person)
+    lines: list[str] = field(default_factory=list)
+    pending: str | None = None  # a label written alone on its line: its value is on the next line(s)
+
+    def flush(self) -> None:
+        if self.current.values:
+            self.current.source = "\n".join(self.lines)[:2000]
+            self.people.append(self.current)
+        self.current, self.lines, self.pending = Person(), [], None
+
+    def set(self, key: str, parsed: fields.Parsed, overwrite: bool = True) -> None:
+        person = self.current
+        if key == "_feminine":
+            person.feminine = True
+            return
+        if key in MULTI and person.has(key):
+            old = person.values[key]
+            new = parsed.value
+            if isinstance(old, list) and isinstance(new, list):
+                person.values[key] = old + [v for v in new if v not in old]
+            elif isinstance(old, str) and isinstance(new, str):
+                person.values[key] = f"{old}; {new}"
+            return
+        if person.has(key) and not overwrite:
+            return
+        person.values[key] = parsed.value
+        if parsed.issue:
+            person.issues[key] = parsed.issue
+        if parsed.feminine or (key == "gender" and parsed.value == "female"):
+            person.feminine = True
+
+    def line(self, raw: str) -> None:
+        line = _BULLET.sub("", raw, count=1).strip()
+        if not line:
+            return
+        items = _items(line)
+        labelled = [(k, v) for k, v in items if k is not None]
+        free_text = " ".join(v for k, v in items if k is None)
+        found = _free(free_text) if free_text else _Found()
+        if free_text:
+            _segments(free_text, found)  # "...، معلمة، مطلقة، هواياتي: ..." has comma parts beside its label
+        if free_text and items[0][0] is None and not any(k == "name" for k, _ in labelled):
+            _name_at_start(items[0][1], found)  # the line starts with free text: "Maria Lopez is 27 ... Email: ..."
+        if free_text and not labelled:
+            short = free_text.strip(_TRIM)
+            if not found.values and not self.pending and len(short.split()) <= 4 and looks_like_job(short):
+                found.put("job", fields.Parsed(short), 0)  # a job written alone on its line: "طالب جامعي"
+
+        # A value on the line after its label ("الهوايات:" then "- القراءة").
+        if self.pending and not labelled and not (set(found.values) - {"_feminine"}):
+            self._continue_pending(line)
+            self.lines.append(raw)
+            return
+
+        # A field this person already has means the line is about the next person.
+        repeats = any(self.current.has(k) for k, v in labelled if k not in MULTI and v)
+        if "name" in found.values and self.current.has("name"):
+            repeats = not _same_name(str(found.values["name"].value), str(self.current.values["name"]))
+        if repeats:
+            self.flush()
+
+        self.pending = None
+        for key, value in labelled:
+            if not value:
+                self.pending = key
+                continue
+            if parsed := _parse(key, value):
+                self.set(key, parsed)
+        for key, parsed in found.values.items():
+            self.set(key, parsed, overwrite=False)
+        self.lines.append(raw)
+
+    def _continue_pending(self, line: str) -> None:
+        key = self.pending
+        if key is None:
+            return
+        single = key in fields.BY_KEY and key not in MULTI
+        if single and self.current.has(key):
+            self.pending = None
+            return
+        old = self.current.values.get(key)
+        if key not in fields.BY_KEY and isinstance(old, str) and old:
+            self.current.values[key] = f"{old}; {line}"[:500]  # a custom label over several lines
+        elif parsed := _parse(key, line):
+            self.set(key, parsed)
+        if single:
+            self.pending = None
+
+
+def _same_name(a: str, b: str) -> bool:
+    """ "Sara" and "Sara Ahmed" are the same person; "Sara" and "Omar" aren't."""
+    a, b = fold(a), fold(b)
+    return a == b or a.startswith(b + " ") or b.startswith(a + " ")
+
+
+def _blocks(lines: list[str]) -> list[list[str]]:
+    blocks: list[list[str]] = [[]]
+    for line in lines:
+        if not line.strip() or _SEPARATOR.fullmatch(line):
+            if blocks[-1]:
+                blocks.append([])
+        else:
+            blocks[-1].append(line)
+    return [b for b in blocks if b]
+
+
+def _from_text(lines: list[str]) -> list[Person]:
+    builder = _Builder()
+    for block in _blocks(lines):
+        for line in block:
+            builder.line(line)
+        builder.flush()
+    return [p for p in _merge_orphans(builder.people) if not set(p.values) <= _WEAK]
+
+
+# A paragraph that only names a place or "likes" something ("The meeting is in London", "I love this
+# product") isn't about a person. Rows need at least one detail that only people have.
+_WEAK = {"city", "country", "hobbies", "notes"}
+
+
+def _merge_orphans(people: list[Person]) -> list[Person]:
+    """A paragraph with no name ("Hobbies: chess" after a blank line) belongs to the person above it."""
+    out: list[Person] = []
+    for person in people:
+        if out and not person.has("name") and not (set(person.values) & set(out[-1].values)):
+            out[-1].values.update(person.values)
+            out[-1].issues.update(person.issues)
+            out[-1].feminine = out[-1].feminine or person.feminine
+            out[-1].source = f"{out[-1].source}\n\n{person.source}"[:2000]
+        else:
+            out.append(person)
+    return out
+
+
+# ------------------------------------------------------------------ pasted tables
+def _from_table(lines: list[str]) -> list[Person] | None:
+    """CSV, tab-separated (pasted from Excel) or Markdown tables whose header row names the fields."""
+    lines = [line for line in lines if line.strip()]
+    if len(lines) < 2:
+        return None
+    for skip in range(min(3, len(lines) - 1)):
+        body = lines[skip:]
+        if all(line.startswith("|") for line in body):
+            body = [line.strip().strip("|") for line in body if not re.fullmatch(r"[\s|:\-]+", line)]
+            delimiters = ["|"]
+        else:
+            delimiters = ["\t", ",", ";", "|", "،"]
+        for delimiter in delimiters:
+            rows = list(csv.reader(io.StringIO("\n".join(body)), delimiter=delimiter, skipinitialspace=True))
+            if len(rows) < 2:
+                continue
+            header = [h.strip() for h in rows[0]]
+            if len(header) < 2:
+                continue
+            keys = [fields.match_label(h) for h in header]
+            if sum(k is not None for k in keys) < 2:
+                continue
+            if sum(len(r) == len(header) for r in rows[1:]) < 0.8 * (len(rows) - 1):
+                continue
+            return _table_people(header, keys, rows[1:])
+    return None
+
+
+def _table_people(header: list[str], keys: list[str | None], rows: list[list[str]]) -> list[Person]:
+    used: set[str] = set()
+    columns: list[str | None] = []
+    for title, key in zip(header, keys, strict=True):
+        key = key if key and key not in used else _custom_label(title)
+        if key in used:
+            key = None
+        if key:
+            used.add(key)
+        columns.append(key)
+    people = []
+    for row in rows:
+        builder = _Builder()
+        for key, cell in zip(columns, row, strict=False):  # short rows: missing cells stay empty
+            if key and (parsed := _parse(key, cell.strip())):
+                builder.set(key, parsed)
+        builder.lines.append(", ".join(row))
+        builder.flush()
+        people.extend(builder.people)
+    return people
+
+
+# ------------------------------------------------------------------ entry point
+def extract(text: str, today: date | None = None) -> Table:
+    """Read every person described in ``text`` (Arabic, English or both) into a table."""
+    text = clean(text)
+    lines = text.split("\n")
+    people = (_from_table(lines) or _from_text(lines))[:MAX_PEOPLE]
+    for person in people:
+        check(person, today)
+    return Table(people, build_columns(people), "ar" if is_arabic(text) else "en")
