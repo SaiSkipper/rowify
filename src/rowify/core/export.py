@@ -209,6 +209,18 @@ def _markdown(table: Table, path: Path, lang: str) -> None:
 
 
 # ------------------------------------------------------------------ HTML and PDF
+_ARABIC_LETTER = re.compile(r"[\u0600-\u06FF]")
+
+
+def _cell_html(value: str, rtl: bool, for_pdf: bool) -> str:
+    """Escaped cell text. In a right-to-left table a phone number or e-mail is kept left to right, or
+    "+962 79..." would show as "...79 962+"."""
+    text = html.escape(value)
+    if not rtl or not value or _ARABIC_LETTER.search(value) or not re.search(r"[\d@]", value):
+        return text
+    return f"\u200e{text}" if for_pdf else f'<bdi dir="ltr">{text}</bdi>'
+
+
 def to_html(table: Table, lang: str, for_pdf: bool = False) -> str:
     """A complete, self-contained page. Every value is escaped, so text can't become markup."""
     rtl = lang == "ar"
@@ -220,7 +232,7 @@ def to_html(table: Table, lang: str, for_pdf: bool = False) -> str:
         for c, value in enumerate(row):
             issue = table.people[r].issues.get(table.columns[c].key)
             attrs = f' class="warn" title="{html.escape(issue)}"' if issue else ""
-            cells.append(f"<td{attrs}>{html.escape(value)}</td>")
+            cells.append(f"<td{attrs}>{_cell_html(value, rtl, for_pdf)}</td>")
         body.append("<tr>" + "".join(cells) + "</tr>")
     n = len(table.people)
     count = f"عدد الأشخاص: {n}" if rtl else f"{n} {'person' if n == 1 else 'people'}"

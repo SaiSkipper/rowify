@@ -72,6 +72,17 @@ def test_html_escapes_everything(tmp_path):
     assert "default-src 'none'" in page  # the page can't load anything from outside
 
 
+def test_phone_numbers_keep_their_plus_in_an_arabic_page(table):
+    # In a right-to-left table "+962..." would show as "...962+": numbers and e-mails are kept left to right.
+    from rowify.core.export import to_html
+
+    phone = table.people[0].values["phone"]
+    assert f'<bdi dir="ltr">{phone}</bdi>' in to_html(table, "ar")
+    assert f"\u200e{phone}" in to_html(table, "ar", for_pdf=True)  # Qt's rich text has no <bdi>
+    assert "<bdi" not in to_html(table, "en") and "\u200e" not in to_html(table, "en", for_pdf=True)
+    assert "<bdi" not in to_html(table, "ar").split("<tbody>")[1].split("أحمد")[0]  # Arabic text is left as it is
+
+
 def test_markdown_escapes_pipes(tmp_path):
     table = extract("Name: A | B\nAge: 3", TODAY)
     assert "A \\| B" in save(table, tmp_path / "p.md").read_text(encoding="utf-8")
