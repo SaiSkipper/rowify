@@ -1,5 +1,9 @@
 # Rowify
 
+[![CI](https://github.com/SaiSkipper/rowify/actions/workflows/ci.yml/badge.svg)](https://github.com/SaiSkipper/rowify/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-blue)
+
 **Messy text about people in, a clean table out.** Paste notes, forms, chat messages or whole
 documents, in Arabic or English, and Rowify pulls out each person's name, age, date of birth, job,
 hobbies, marital status and more into a table you can fix by hand and save as **Excel, CSV, JSON,
