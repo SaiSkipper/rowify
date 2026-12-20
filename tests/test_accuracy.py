@@ -48,9 +48,24 @@ def test_every_field_is_read(text, people):
     "Order #48213 shipped on 12/03/2024 to Cairo.",
     "I work from home on Mondays.",
     "الطقس اليوم حار في الرياض و جدة",
+    "عندي سؤال عن العامل",
+    "الطالب طالب بحقوقه",
+    "مرحبا الاجتماع مع المدير بكرا",
 ])
 def test_text_about_no_one_gives_no_rows(text):
     assert extract(text, TODAY).people == []
+
+
+def test_a_job_alone_on_its_line_is_still_read():
+    assert extract("طالب جامعي", TODAY).people[0].values["job"] == "طالب جامعي"
+    assert extract("software engineer", TODAY).people[0].values["job"] == "software engineer"
+
+
+def test_a_relative_s_job_is_not_theirs():
+    person = extract("سارة 30 سنة زوجها مهندس من عمان", TODAY).people[0]
+    assert person.values.get("job") is None and person.values["age"] == 30
+    person = extract("هبة عمرها 22 وأبوها طبيب", TODAY).people[0]
+    assert person.values.get("job") is None
 
 
 def test_greetings_and_titles_are_not_part_of_the_name():

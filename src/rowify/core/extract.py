@@ -282,6 +282,9 @@ def _free(text: str) -> _Found:
             found.put("name", fields.Parsed(name), m.start())  # only "I am ...": "هو ..." is too often not a name
         break
 
+    if "job" not in found.values and found.values.keys() & _ABOUT_A_PERSON:
+        _bare_job(text, found)
+
     # hobbies
     def hobbies(m: re.Match[str]) -> fields.Parsed | None:
         items = split_list(_strip_b(_take(after(m), _LIST_STOP, 20, _SENTENCE_END)))
@@ -311,6 +314,40 @@ def _free(text: str) -> _Found:
     return found
 
 
+# Words after which a job is someone else's: "زوجها مهندس", "أبوها طبيب", "مع مدير".
+_RELATIVES = frozenset(fold(w) for w in (
+    "زوج", "زوجها", "زوجته", "زوجي", "زوجتي", "أبو", "ابو", "أبوه", "ابوه", "أبوها", "ابوها", "أبي", "ابي", "والد",
+    "والده", "والدها", "والدي", "أم", "ام", "أمه", "امه", "أمها", "امها", "أمي", "امي", "والدة", "والدته", "والدتها",
+    "والدتي", "أخو", "اخو", "أخوه", "اخوه", "أخوها", "اخوها", "أخي", "اخي", "أخت", "اخت", "أخته", "اخته", "أختها",
+    "اختها", "أختي", "اختي", "ابن", "ابنه", "ابنها", "ابني", "بنت", "بنته", "بنتها", "بنتي", "ابنة", "ابنته", "ابنتها",
+    "صديق", "صديقه", "صديقها", "صديقي", "صديقة", "صديقته", "صديقتها", "صديقتي", "خطيب", "خطيبها", "خطيبة",
+    "خطيبته", "مع", "عند", "عم", "عمه", "عمها", "خال", "خاله", "خالها", "جد", "جده", "جدها", "جار", "جاره", "جارها",
+))
+_WORD = re.compile(r"[\u0621-\u064A\u0640]+")
+# A bare job word is only taken when the sentence is already about someone ("خالد مهندس عمره 30"),
+# never on its own ("الطالب طالب بحقوقه").
+_ABOUT_A_PERSON = frozenset({"name", "age", "birth_date", "marital_status"})
+
+
+def _bare_job(text: str, found: _Found) -> None:
+    """ "خالد مهندس عمره 30", "لينا 25 سنة معلمة من السلط": an Arabic job word standing alone in the
+    sentence, with no "بشتغل" or comma to point at it. Only words on the job list count, as written
+    (not "المدير"), and never right after a relative ("زوجها مهندس") or "مع"."""
+    words = list(_WORD.finditer(text))
+    for index, m in enumerate(words[:40]):
+        word = fold(m[0])
+        two = f"{word} {fold(words[index + 1][0])}" if index + 1 < len(words) else ""
+        job = two if two in fields.JOBS_FOLDED else word if word in fields.JOBS_FOLDED else ""
+        if not job:
+            continue
+        before = fold(words[index - 1][0]) if index else ""
+        if before in _RELATIVES or before.removeprefix("و") in _RELATIVES:
+            continue
+        end = words[index + 1].end() if job == two else m.end()
+        found.put("job", fields.Parsed(text[m.start(): end]), m.start())
+        return
+
+
 _PLACE_AFTER = re.compile(r"(?<!\w)(?:from|in|من|مِن|في|فى)\s(?=\S)", re.I)
 
 
@@ -326,6 +363,15 @@ def _known_place(text: str, found: _Found) -> None:
             if len(words) >= size and (kind := place_kind(phrase)):
                 found.put(kind, fields.Parsed(phrase), m.start())
                 break
+
+
+def _job_line(line: str) -> bool:
+    """A line that is only a job: "طالب جامعي", "مهندس برمجيات", "software engineer". In Arabic it starts with
+    the job word itself, so "عندي سؤال عن العامل" and "الطالب طالب بحقوقه" are not one."""
+    if has_latin(line):
+        return looks_like_job(line)
+    words = fold(line).split()
+    return bool(words) and (fold(line) in fields.JOBS_FOLDED or words[0] in fields.JOBS_FOLDED)
 
 
 def _as_name(phrase: str, need_capitals: bool) -> fields.Parsed | None:
@@ -492,7 +538,7 @@ class _Builder:
             _name_at_start(items[0][1], found)  # the line starts with free text: "Maria Lopez is 27 ... Email: ..."
         if free_text and not labelled:
             short = free_text.strip(_TRIM)
-            if not found.values and not self.pending and len(short.split()) <= 4 and looks_like_job(short):
+            if not found.values and not self.pending and len(short.split()) <= 4 and _job_line(short):
                 found.put("job", fields.Parsed(short), 0)  # a job written alone on its line: "طالب جامعي"
 
         # A value on the line after its label ("الهوايات:" then "- القراءة").

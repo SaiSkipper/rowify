@@ -176,4 +176,17 @@ HOLDOUT: list[tuple[str, list[dict]]] = [
         "رقم الهاتف: 0795551234\nالاسم: بشار\nالبريد الإلكتروني: bashar@example.com\nالعمل: مهندس برمجيات",
         [{"phone": "0795551234", "name": "بشار", "email": "bashar@example.com", "job": "مهندس برمجيات"}],
     ),
+    # A plain sentence with no commas: the job word stands on its own.
+    (
+        "لينا ٢٥ سنة معلمة من السلط",
+        [{"name": "لينا", "age": 25, "job": "معلمة", "city": "السلط"}],
+    ),
+    (
+        "خالد مهندس عمره 30 من عمان",
+        [{"name": "خالد", "age": 30, "job": "مهندس", "city": "عمان"}],
+    ),
+    (
+        "رنا ممرضة من اربد عمرها 31 سنة ومتزوجة",
+        [{"name": "رنا", "age": 31, "job": "ممرضة", "marital_status": "married"}],
+    ),
 ]
