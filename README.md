@@ -102,7 +102,7 @@ key such as `married`) and only become Arabic or English text when shown or save
 
 ## Tests
 
-110 tests cover:
+132 tests cover:
 
 - accuracy: 32 hand-written texts (Arabic, English and mixed, 12 of them kept back and never tuned
   on) where every field of every person is checked, plus texts about nobody that must give no rows.
@@ -115,7 +115,7 @@ key such as `married`) and only become Arabic or English text when shown or save
 
 Hostile input (huge whitespace runs, thousands of repeated trigger words, zip bombs, broken PDFs)
 is part of the suite and has to finish in well under a second each. CI runs the suite on Windows
-and Linux with Python 3.10 and 3.12.
+and Linux with Python 3.10, 3.12 and 3.14.
 
 See [SECURITY.md](SECURITY.md) for what Rowify does to keep files and exports safe.
 
