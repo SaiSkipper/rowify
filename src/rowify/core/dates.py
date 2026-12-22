@@ -2,12 +2,16 @@
 
 Results are text: ``"1998-03-12"`` for a full date, ``"1998-03"`` for a month and
 ``"1998"`` for a year alone. Numeric dates are read day first (the usual order in Arabic
-countries and most of the world) unless that can't be right, as in 03/25/1998.
+countries and most of the world) unless that can't be right, as in 03/25/1998. One such date
+decides for the whole text: 04/05/1999 beside it is the 5th of April (see ``month_first``).
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date
 
 from .text import clean, fold, loose
@@ -40,6 +44,25 @@ _YEAR = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
 _FOLDED = {fold(name): number for name, number in _BY_NAME.items()}
 
 
+_MONTH_FIRST: ContextVar[bool] = ContextVar("month_first", default=False)
+
+
+def month_first(text: str) -> bool:
+    """True when the text writes 12/31/1998: some date can only be read that way, and none the other way."""
+    dates = [(int(m[1]), int(m[2])) for m in _DMY.finditer(text)]
+    return any(a <= 12 < b <= 31 for a, b in dates) and not any(b <= 12 < a <= 31 for a, b in dates)
+
+
+@contextmanager
+def reading_order(text: str) -> Iterator[None]:
+    """Inside this block, ``parse_date`` reads 04/05/1999 in the order ``text`` uses."""
+    token = _MONTH_FIRST.set(month_first(text))
+    try:
+        yield
+    finally:
+        _MONTH_FIRST.reset(token)
+
+
 def _month(name: str) -> int | None:
     return _FOLDED.get(fold(" ".join(name.split())))
 
@@ -68,7 +91,7 @@ def parse_date(text: str, today: date | None = None) -> str | None:
         return _full(int(m[1]), int(m[2]), int(m[3]), today)
     if m := _DMY.search(text):
         first, second, year = int(m[1]), int(m[2]), _year_of(m[3], today)
-        day, month = (second, first) if first <= 12 < second else (first, second)
+        day, month = (second, first) if first <= 12 < second or _MONTH_FIRST.get() and first <= 12 else (first, second)
         return _full(year, month, day, today)
     if m := _D_MONTH_Y.search(text):
         if (month := _month(m[2])) is not None:

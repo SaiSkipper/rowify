@@ -27,6 +27,8 @@ that in a second, flags anything that looks wrong, and keeps a human in charge o
 | `1. أحمد، 25، مهندس، متزوج` | short comma lists, with or without numbering |
 | CSV, tab-separated (pasted from Excel), Markdown tables, Word tables | tables with a header row |
 | `12/03/1997`, `1997-03-12`, `5 آذار 1994`, `March 3rd, 1998`, `مواليد ١٩٩٥` | dates in many forms, Arabic month names (both the Egyptian and Levantine sets) and Arabic digits |
+| `03/25/1998` beside `04/05/1999` | one date that can only be month first decides for the whole text |
+| `[12/20/26, 9:14 PM] Omar: الاسم: خالد العمر: 33` | details on one line, also in a copied WhatsApp message |
 
 It also:
 

@@ -81,7 +81,8 @@ for _field in FIELDS:
         if fold(_label).startswith("ال") and len(_label) > 4:
             _LABELS.setdefault(fold(_label)[2:], _field.key)  # "اسم" for "الاسم", "عمر" for "العمر"
 _LABEL_EXTRAS = frozenset({"address", "number", "no", "current", "title", "full", "home", "personal",
-                           "contact", "of", "residence", "present", "الحالي", "الحالية", "الكامل", "الشخصي"})
+                           "contact", "of", "residence", "present", "employee", "student", "customer", "client",
+                           "member", "patient", "الموظف", "الموظفة", "الطالب", "الطالبة", "العميل", "الزبون", "المريض", "الحالي", "الحالية", "الكامل", "الشخصي"})
 _LABEL_NOISE = re.compile(r"^(?:my|his|her|your|the|their)\s+|[\s.\-_*#•:]+$", re.I)
 
 
@@ -242,6 +243,9 @@ def tidy_name(text: str) -> str:
     return text
 
 
+_BABY = re.compile(r"\d\s?(?:months?|weeks?|days?|mo)\b|\d\s?(?:شهر|شهور|أشهر|اشهر|أسبوع|أسابيع|يوم|أيام)(?!\w)", re.I)
+
+
 @dataclass
 class Parsed:
     value: object  # what goes in the cell
@@ -259,7 +263,7 @@ def normalize(key: str, raw: str) -> Parsed | None:
         return Parsed(name) if name else None
     if key == "age":
         m = re.search(r"(?<!\d)\d{1,3}(?!\d)", raw)
-        if not m:
+        if not m or _BABY.search(raw):
             return Parsed(raw, "Couldn't read an age here")
         age = int(m[0])
         return Parsed(age) if 0 < age <= 120 else Parsed(age, "This age looks wrong")
@@ -276,6 +280,11 @@ def normalize(key: str, raw: str) -> Parsed | None:
         items = split_list(raw)
         return Parsed(items) if items else None
     if key == "phone":
+        parts = re.split(r"\s?(?:[/,،;؛|]|\bor\b|(?<!\w)أو(?!\w))\s?", raw)
+        if len(parts) > 1:  # "0791234567 / 0781234567"
+            several = [normalize("phone", part) for part in parts]
+            if all(p and not p.issue for p in several):
+                return Parsed(" / ".join(str(p.value) for p in several if p))
         digits = _PHONE_CHARS.sub("", raw)
         plus = digits.startswith("+")
         digits = digits.replace("+", "")

@@ -263,3 +263,71 @@ def test_random_input_never_crashes():
         text = "".join(rnd.choice(pieces) if rnd.random() < 0.9 else chr(rnd.randint(1, 0x10FFFF))
                        for _ in range(rnd.randint(0, 60)))
         extract(text, TODAY)
+
+
+# ------------------------------------------------------------------ found with real-world input
+def people(text):
+    return [p.values for p in extract(text).people]
+
+
+def test_one_american_date_decides_for_the_whole_text():
+    rows = people("name,dob\nSam Lee,03/25/1998\nAna Ruiz,04/05/1999\n")
+    assert [r["birth_date"] for r in rows] == ["1998-03-25", "1999-04-05"]
+    rows = people("name,dob\nSam Lee,25/03/1998\nAna Ruiz,04/05/1999\n")
+    assert [r["birth_date"] for r in rows] == ["1998-03-25", "1999-05-04"]
+
+
+def test_a_staff_table_keeps_every_column():
+    rows = people("Employee Name,Department,Salary,Start Date\nSam Lee,Kitchen,450,01/02/2024\nAna Ruiz,Design,900,15/03/2023\n")
+    assert rows[0] == {"name": "Sam Lee", "Department": "Kitchen", "Salary": "450", "Start Date": "01/02/2024"}
+    assert len(rows) == 2
+
+
+def test_family_name_first_in_a_table():
+    rows = people('Name,Job\n"Lee, Sam",Chef\n"Ruiz, Ana Maria",Architect\n')
+    assert [r["name"] for r in rows] == ["Sam Lee", "Ana Maria Ruiz"]
+
+
+@pytest.mark.parametrize("text", [
+    "الاسم: خالد حسن العمر: 33 الوظيفة: مهندس",
+    "[12/20/26, 9:14 PM] Omar: الاسم: خالد حسن العمر: 33 الوظيفة: مهندس",
+    "20/12/2026, 21:14 - Omar: الاسم: خالد حسن، العمر: 33، الوظيفة: مهندس",
+    "الاسم خالد حسن العمر 33 الوظيفة مهندس",
+])
+def test_arabic_details_on_one_line(text):
+    assert people(text) == [{"name": "خالد حسن", "age": 33, "job": "مهندس"}]
+
+
+def test_english_labels_on_one_line_without_commas():
+    assert people("Full name: Sam Lee Age: 30 Job title: Teacher Marital status: single") == [
+        {"name": "Sam Lee", "age": 30, "job": "Teacher", "marital_status": "single"}]
+
+
+def test_a_second_phone_is_kept_under_its_own_label():
+    [row] = people("Name: Sam Lee\nEmergency phone: 0791234567\nPhone: 0780000000\nWork email: a@b.com\nEmail: c@d.com")
+    assert row == {"name": "Sam Lee", "Emergency phone": "0791234567", "phone": "0780000000",
+                   "Work email": "a@b.com", "email": "c@d.com"}
+
+
+def test_notes_that_mention_someone_stay_notes():
+    [row] = people("Name: Zed\nNotes: Met Tom. Anna is 35 and works as a nurse.")
+    assert row == {"name": "Zed", "notes": "Met Tom. Anna is 35 and works as a nurse."}
+
+
+def test_two_people_in_one_paragraph():
+    rows = people("Tom is 40 and works as a pilot. Anna is 35 and works as a nurse. She lives in Madrid.")
+    assert [(r["name"], r["age"], r["job"]) for r in rows] == [("Tom", 40, "pilot"), ("Anna", 35, "nurse")]
+    assert rows[1]["city"] == "Madrid"
+    rows = people("أحمد عمره 30 ويعمل مهندس. سارة عمرها 25 وتعمل معلمة.")
+    assert [(r["name"], r["age"]) for r in rows] == [("أحمد", 30), ("سارة", 25)]
+
+
+def test_a_cv_heading_is_not_a_job_and_a_city_is_not_a_name():
+    [row] = people("SARA NASSER\nGraphic Designer\nAmman, Jordan | +962 79 123 4567 | sara@example.com")
+    assert row["job"] == "Graphic Designer" and row["city"] == "Amman" and row.get("name") != "Amman"
+
+
+def test_two_phone_numbers_and_a_baby():
+    [person] = extract("Name: Ali\nPhone: 0791234567 / 0781234567\nAge: 8 months").people
+    assert person.values["phone"] == "0791234567 / 0781234567" and "phone" not in person.issues
+    assert person.values["age"] == "8 months" and "age" in person.issues

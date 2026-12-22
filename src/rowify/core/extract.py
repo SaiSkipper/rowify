@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from . import fields
-from .dates import parse_date
+from .dates import parse_date, reading_order
 from .fields import looks_like_job, marital_of, normalize, split_list, tidy_name
 from .places import place_kind
 from .table import Person, Table, build_columns, check
@@ -33,6 +33,14 @@ _DASH_PAIR = re.compile(r"^([^\-–—]{1,40}?)\s[-–—]\s(.+)$")
 _SPLIT_PAIRS = re.compile(  # "Name: Ali, Age: 30" and "...two kids. Hobbies: chess": a new label after a comma or a full stop
     r"\s?[,،;؛|]\s?(?=[^,،;؛|:：=]{1,40}[:：=])|(?<=[.!?؟])\s(?=[^,،;؛|:：=.!?؟]{1,40}[:：=])"
 )
+# "الاسم: خالد العمر: 33 الوظيفة: مهندس": a known label after a value, with only a space between them
+_NEXT_LABEL = re.compile(
+    r"\s(?=" + any_of([label for f in fields.FIELDS for label in f.labels]) + r"\s?[:：])", re.I)
+# "[12/20/26, 9:14 PM] Omar: ..." and "20/12/2026, 21:14 - Omar: ...": who sent a WhatsApp message, and when
+_CHAT = re.compile(r"^\[?\d{1,4}[/.\-]\d{1,2}[/.\-]\d{1,4}[,،]?\s\d{1,2}:\d{2}(?::\d{2})?\s?(?:[AaPp]\.?[Mm]\.?|ص|م)?\]?"
+                   r"\s?[-–]?\s?[^:]{1,40}:\s")
+_SENTENCES = re.compile(r"(?<=[^\W\d_][.!?؟])\s+(?=[^\W\d_])")
+_FAMILY_FIRST = re.compile(r"([^\W\d_][\w'’\-]*(?: [^\W\d_][\w'’\-]*)?), ?([^\W\d_][\w'’\-]*\.?(?: [^\W\d_][\w'’\-]*\.?){0,2})")
 _SENTENCE_END = re.compile(r"[.!?؟؛;\n()\[\]\"«»|]")
 _CLAUSE_END = re.compile(r"[,،.!?؟؛;\n()\[\]\"«»|:]")
 _PARTS = re.compile(r"\s?[,،;؛|]\s?|\s[-–—]\s")
@@ -369,7 +377,9 @@ def _job_line(line: str) -> bool:
     """A line that is only a job: "طالب جامعي", "مهندس برمجيات", "software engineer". In Arabic it starts with
     the job word itself, so "عندي سؤال عن العامل" and "الطالب طالب بحقوقه" are not one."""
     if has_latin(line):
-        return looks_like_job(line)
+        # "Peter Fischer" ends like "teacher": a line of capitalised words needs a word from the job list
+        return looks_like_job(line) if not line.istitle() and not line.isupper() else any(
+            fold(w) in fields.JOBS_FOLDED for w in [line, *line.split()])
     words = fold(line).split()
     return bool(words) and (fold(line) in fields.JOBS_FOLDED or words[0] in fields.JOBS_FOLDED)
 
@@ -448,8 +458,12 @@ def _name_at_start(line: str, found: _Found) -> None:
         title = words.pop(0)
         if fold(title.strip(".")) not in _TITLES | _GREETING_WORDS:
             found.put("job", fields.Parsed(title.removeprefix("ال")), 0)
+    while len(words) > 1 and fields.match_label(words[0]) == "name":  # "الاسم خالد حسن العمر 33"
+        words.pop(0)
     if name := _valid_name(" ".join(words), need_capitals=True):
-        found.values["name"] = fields.Parsed(name)
+        places = [fold(str(found.values[k].value)) for k in ("city", "country") if k in found.values]
+        if fold(name) not in places:  # "Amman, Jordan | 079...": the place is not the person
+            found.values["name"] = fields.Parsed(name)
 
 
 # ------------------------------------------------------------------ labelled lines
@@ -462,13 +476,30 @@ def _custom_label(label: str) -> str | None:
     return label
 
 
+def _someone_elses(label: str, inside: set[str]) -> bool:
+    """ "Emergency phone: 079..." and "Work email: ..." are details of their own: read as this person's
+    phone they would be dropped, or start a new person, as soon as there is a "Phone:" line too."""
+    return inside <= {"phone", "email"} and any(
+        fields.match_label(word) in ("phone", "email") for word in label.split())
+
+
+def _pieces(line: str) -> list[str]:
+    out: list[str] = []
+    for piece in _SPLIT_PAIRS.split(line):
+        colon = re.search(r"[:：]", piece)
+        out += [piece[: colon.end()] + part if n == 0 else part
+                for n, part in enumerate(_NEXT_LABEL.split(piece[colon.end():]))] if colon else [piece]
+    return out
+
+
 def _items(line: str) -> list[tuple[str | None, str]]:
     """Split a line into (field key or custom label, value) pairs, and (None, text) for free text."""
     out: list[tuple[str | None, str]] = []
-    for piece in _SPLIT_PAIRS.split(line):
+    for piece in _pieces(line):
         if m := _PAIR.match(piece):
             key = fields.match_label(m[1])
-            if key is None and (custom := _custom_label(m[1])) and not _free(m[2]).values:
+            if key is None and (custom := _custom_label(m[1])) and (
+                    not (inside := _free(m[2]).values) or _someone_elses(custom, set(inside))):
                 key = custom
             if key is not None and not m[2].startswith("//"):
                 value, rest = m[2].strip(), ""
@@ -528,6 +559,12 @@ class _Builder:
         line = _BULLET.sub("", raw, count=1).strip()
         if not line:
             return
+        sentences = [line] if _PAIR.match(line) else _SENTENCES.split(line, maxsplit=200)
+        for n, sentence in enumerate(sentences[1:], start=1):
+            if _about_someone(sentence):  # "Tom is 40. Anna is 35 and works as a nurse.": a line for each of them
+                self.line(" ".join(sentences[:n]))
+                self.line(" ".join(sentences[n:]))
+                return
         items = _items(line)
         labelled = [(k, v) for k, v in items if k is not None]
         free_text = " ".join(v for k, v in items if k is None)
@@ -580,6 +617,17 @@ class _Builder:
             self.set(key, parsed)
         if single:
             self.pending = None
+
+
+def _about_someone(sentence: str) -> bool:
+    """A sentence that starts with a name and says something only people have."""
+    if _PAIR.match(sentence):
+        return False
+    found = _free(sentence)
+    if "name" in found.values or not found.values.keys() & {"age", "birth_date", "job", "marital_status"}:
+        return False
+    _name_at_start(sentence, found)
+    return "name" in found.values
 
 
 def _same_name(a: str, b: str) -> bool:
@@ -648,8 +696,9 @@ def _from_table(lines: list[str]) -> list[Person] | None:
             if len(header) < 2:
                 continue
             keys = [fields.match_label(h) for h in header]
-            if sum(k is not None for k in keys) < 2:
-                continue
+            known = sum(k is not None for k in keys)
+            if known < 2 and not ("name" in keys and all(_custom_label(h) or h in ("", "#") for h in header)):
+                continue  # one known column is enough when it is the name and the others read like titles
             if sum(len(r) == len(header) for r in rows[1:]) < 0.8 * (len(rows) - 1):
                 continue
             return _table_people(header, keys, rows[1:])
@@ -670,7 +719,10 @@ def _table_people(header: list[str], keys: list[str | None], rows: list[list[str
     for row in rows:
         builder = _Builder()
         for key, cell in zip(columns, row, strict=False):  # short rows: missing cells stay empty
-            if key and (parsed := _parse(key, cell.strip())):
+            cell = cell.strip()
+            if key == "name" and (m := _FAMILY_FIRST.fullmatch(cell)) and "surname" not in columns:
+                cell = f"{m[2]} {m[1]}"  # "Lee, Sam" is Sam Lee
+            if key and (parsed := _parse(key, cell)):
                 builder.set(key, parsed)
         builder.lines.append(", ".join(row))
         builder.flush()
@@ -682,8 +734,9 @@ def _table_people(header: list[str], keys: list[str | None], rows: list[list[str
 def extract(text: str, today: date | None = None) -> Table:
     """Read every person described in ``text`` (Arabic, English or both) into a table."""
     text = clean(text)
-    lines = text.split("\n")
-    people = (_from_table(lines) or _from_text(lines))[:MAX_PEOPLE]
+    lines = [_CHAT.sub("", line, count=1) for line in text.split("\n")]
+    with reading_order(text):
+        people = (_from_table(lines) or _from_text(lines))[:MAX_PEOPLE]
     for person in people:
         check(person, today)
     return Table(people, build_columns(people), "ar" if is_arabic(text) else "en")
