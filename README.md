@@ -69,6 +69,14 @@ rowify people.txt              # no -o: prints a preview and the headline number
 
 The exit code is `0` when people were found, `2` when none were, and `1` on errors.
 
+## Download for Windows
+
+**[Download Rowify-windows.zip](https://github.com/SaiSkipper/rowify/releases/latest/download/Rowify-windows.zip)**,
+extract it and start `Rowify.exe`. Python is not needed.
+
+The program is built from this code by [GitHub Actions](.github/workflows/release.yml), but it is not signed with a
+paid certificate. Windows may warn about it, and Smart App Control refuses to start it. If so, use Python as below.
+
 ## Install and run
 
 Python 3.10 or newer.
@@ -105,7 +113,7 @@ key such as `married`) and only become Arabic or English text when shown or save
 
 ## Tests
 
-168 tests cover:
+169 tests cover:
 
 - accuracy: 32 hand-written texts (Arabic, English and mixed, 12 of them kept back and never tuned
   on) where every field of every person is checked, plus texts about nobody that must give no rows.

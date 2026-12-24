@@ -6,7 +6,18 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, QRunnable, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QPropertyAnimation,
+    QRunnable,
+    Qt,
+    QThread,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QAction, QDesktopServices, QDragEnterEvent, QDropEvent, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -20,6 +31,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSplitter,
@@ -539,9 +551,27 @@ def _reveal(path: Path) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
 
 
+def _show_errors(app: QApplication) -> None:
+    """Show an unexpected error in the window: the Windows download has no console to print one to."""
+    showing = False
+
+    def show(kind, error, trace) -> None:
+        nonlocal showing
+        if sys.stderr:
+            sys.__excepthook__(kind, error, trace)
+        if not showing and QThread.currentThread() is app.thread():  # one at a time, and only from the window's thread
+            showing = True
+            QMessageBox.critical(None, "Something went wrong",
+                                 f"That did not work because of an unexpected error:\n\n{kind.__name__}: {error}")
+            showing = False
+
+    sys.excepthook = show
+
+
 def run() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("Rowify")
+    _show_errors(app)
     app.setStyle("Fusion")
     app.setStyleSheet(theme.STYLE_SHEET)
     app.setWindowIcon(app_icon())

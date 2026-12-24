@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rowify"
-version = "1.0.0"
+version = "1.1.0"
 description = "Turn messy text about people (Arabic or English) into a clean table, and save it as Excel, CSV, JSON, HTML or PDF."
 readme = "README.md"
 license = "MIT"
