@@ -239,6 +239,8 @@ def test_labels_and_lists():
         "+" + "1 " * 20_000,
         chr(10).join("|" + "|".join(["x"] * 50) + "|" for _ in range(1500)),  # a huge table with no headers
         ("Name: Ali" + chr(10) + "Age: 3" + chr(10)) * 3000,
+        "and his brother Omar is 41 " * 1000,
+        "واخوه خالد عمره 20 " * 1000,
     ],
 )
 def test_hostile_input_finishes_fast(text):
@@ -331,3 +333,111 @@ def test_two_phone_numbers_and_a_baby():
     [person] = extract("Name: Ali\nPhone: 0791234567 / 0781234567\nAge: 8 months").people
     assert person.values["phone"] == "0791234567 / 0781234567" and "phone" not in person.issues
     assert person.values["age"] == "8 months" and "age" in person.issues
+
+
+# ------------------------------------------------------------------ nobody is dropped or mixed up
+def picked(text, *keys):
+    return [tuple(row.get(k) for k in keys) for row in people(text)]
+
+
+@pytest.mark.parametrize("text", [
+    "Sara Khalil, 27, from Irbid, phone 0791111111.\nSara Khalil, 45, from Aqaba, phone 0792222222.",
+    "Sara Khalil is 27, lives in Irbid. Phone 0791111111\nSara Khalil is 45, lives in Aqaba. Phone 0792222222",
+])
+def test_two_people_with_the_same_name_stay_two(text):
+    assert picked(text, "name", "age", "city", "phone") == [
+        ("Sara Khalil", 27, "Irbid", "0791111111"), ("Sara Khalil", 45, "Aqaba", "0792222222")]
+
+
+def test_two_people_with_the_same_arabic_name_stay_two():
+    assert picked("محمد أحمد عمره 25 من اربد\nمحمد أحمد عمره 40 من العقبة", "name", "age", "city") == [
+        ("محمد أحمد", 25, "اربد"), ("محمد أحمد", 40, "العقبة")]
+
+
+def test_thousands_of_people_with_one_name_are_all_kept():
+    rows = people("\n".join(f"Sara Khalil, {20 + i % 50}, phone 079{i:07d}" for i in range(3000)))
+    assert len({row["phone"] for row in rows}) == 3000
+
+
+def test_more_lines_about_the_same_person_still_make_one_row():
+    assert people("Sara is 30.\nSara Ahmed works as a nurse.\nSara lives in Irbid.") == [
+        {"name": "Sara", "age": 30, "job": "nurse", "city": "Irbid"}]
+
+
+def test_two_people_nobody_named():
+    assert picked("25, doctor, Amman\n30, teacher, Irbid", "age", "job", "city") == [
+        (25, "doctor", "Amman"), (30, "teacher", "Irbid")]
+
+
+def test_a_second_age_for_the_same_person_is_flagged():
+    [person] = extract("Ali is 30.\nHe is 31 years old.", TODAY).people
+    assert person.values["age"] == 30 and person.issues["age"] == "The text also says 31"
+
+
+@pytest.mark.parametrize(("text", "rows"), [
+    ("Ali (45) lives in Zarqa and his brother Omar is 41.", [("Ali", 45, None, "Zarqa"), ("Omar", 41, None, None)]),
+    ("Ali is 45 and his brother Omar is 41.", [("Ali", 45, None, None), ("Omar", 41, None, None)]),
+    ("Mona, 33, is a doctor in Amman. Her son Zaid is 5.", [("Mona", 33, "doctor", "Amman"), ("Zaid", 5, None, None)]),
+    ("My name is Mona and I am 33. My son Zaid is 5 and I work as a nurse.",
+     [("Mona", 33, "nurse", None), ("Zaid", 5, None, None)]),
+    ("Lina lives with her husband Sami, 40, and works as a chef.", [("Lina", None, "chef", None), ("Sami", 40, None, None)]),
+    ("I am 30 years old, my wife Rana is 28 and my daughter Lea is 3.",
+     [(None, 30, None, None), ("Rana", 28, None, None), ("Lea", 3, None, None)]),
+    ("Sam is 40. His manager, Peter Fischer, is 55.", [("Sam", 40, None, None), ("Peter Fischer", 55, None, None)]),
+    ("Tom is 40. His wife is a nurse. Anna is 35 and works as a pilot.",
+     [("Tom", 40, None, None), ("Anna", 35, "pilot", None)]),
+    ("John Smith, 50, lives in Boston. His father was a farmer.", [("John Smith", 50, None, "Boston")]),
+    ("محمد عمره 25 واخوه خالد عمره 20 من اربد", [("محمد", 25, None, None), ("خالد", 20, None, "اربد")]),
+    ("أحمد، 40، مهندس، زوجته سارة، 35، معلمة", [("أحمد", 40, "مهندس", None), ("سارة", 35, "معلمة", None)]),
+    ("أحمد عمره 40 وزوجته تعمل معلمة وهو مهندس", [("أحمد", 40, "مهندس", None)]),
+    ("خالد عمره 40 وزوجته مهندسة عمرها 35", [("خالد", 40, None, None)]),
+])
+def test_a_relative_s_details_are_their_own(text, rows):
+    assert picked(text, "name", "age", "job", "city") == rows
+
+
+def test_what_follows_a_relative_goes_to_the_right_person():
+    mona, zaid = people("Mona is 33. Her son Zaid is 5. He likes football. She loves reading.")
+    assert mona["hobbies"] == ["reading"] and zaid["hobbies"] == ["football"]
+    ali, omar = people("Ali is 45 and his brother Omar is 41.\nPhone: 0791234567\n\nHobbies: chess")
+    assert ali["phone"] == "0791234567" and ali["hobbies"] == ["chess"] and set(omar) == {"name", "age"}
+
+
+@pytest.mark.parametrize(("text", "name"), [
+    ("اسمي علي وعمري 30", "علي"), ("سارة علي عمرها 30 سنة", "سارة علي"), ("علي حسن، 30، مهندس", "علي حسن"),
+    ("أنا علي من عمان عمري 22", "علي"), ("محمد علي عمره 40 ويعمل طبيب", "محمد علي"), ("اسمي سامي على فكرة وعمري 30", "سامي"),
+])
+def test_ali_is_a_name_and_not_the_word_on(text, name):
+    [row] = people(text)
+    assert row["name"] == name
+
+
+def test_a_sentence_after_a_comma_list():
+    [row] = people("Dana Saleh, 26, accountant, Irbid. Her email is dana@x.com and her phone is 0791112223.")
+    assert row == {"name": "Dana Saleh", "age": 26, "job": "accountant", "city": "Irbid", "email": "dana@x.com",
+                   "phone": "0791112223"}
+
+
+def test_a_relative_with_no_details_changes_nothing():
+    assert picked("I live with my brother Omar in Amman and I'm 30 years old.", "age", "city") == [(30, "Amman")]
+
+
+@pytest.mark.parametrize(("text", "name"), [
+    ("Contact: Rami Nasser - rami@x.com - +962 79 123 4567 - Aqaba", "Rami Nasser"),
+    ("Contact: 0791234567", None),
+    ("Student: Omar Ali, 20, Irbid", "Omar Ali"),
+    ("العميل: خالد حسن، 33، عمان", "خالد حسن"),
+])
+def test_a_heading_is_not_the_name(text, name):
+    [row] = people(text)
+    assert row.get("name") == name and row.get("job") is None
+
+
+def test_values_under_each_other_without_labels():
+    assert picked("Omar Haddad\n41\nZarqa\n\nLina Saleh\n29\nAmman", "name", "age", "city") == [
+        ("Omar Haddad", 41, "Zarqa"), ("Lina Saleh", 29, "Amman")]
+    assert picked("خالد حسن\n33\nمهندس\nسارة علي\n28\nمعلمة", "name", "age", "job") == [
+        ("خالد حسن", 33, "مهندس"), ("سارة علي", 28, "معلمة")]
+    assert people("Tea\n2\nCoffee\n3") == [] and people("شاي\n2\nقهوة\n3") == []
+    [cv] = people("SARA NASSER\nGraphic Designer\nAmman, Jordan | +962 79 123 4567 | sara@example.com")
+    assert (cv["name"], cv["job"], cv["country"]) == ("Sara Nasser", "Graphic Designer", "Jordan")

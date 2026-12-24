@@ -29,10 +29,13 @@ that in a second, flags anything that looks wrong, and keeps a human in charge o
 | `12/03/1997`, `1997-03-12`, `5 آذار 1994`, `March 3rd, 1998`, `مواليد ١٩٩٥` | dates in many forms, Arabic month names (both the Egyptian and Levantine sets) and Arabic digits |
 | `03/25/1998` beside `04/05/1999` | one date that can only be month first decides for the whole text |
 | `[12/20/26, 9:14 PM] Omar: الاسم: خالد العمر: 33` | details on one line, also in a copied WhatsApp message |
+| `Ali is 45 and his brother Omar is 41.` / `محمد عمره 25 وأخوه خالد عمره 20` | a relative's details as their own row, never mixed into the first person |
+| `Omar Haddad`, `41`, `Zarqa` under each other | bare values on their own lines |
 
 It also:
 
 - **starts a new person** at a blank line or a repeated label, and joins a stray paragraph to the person above it;
+- **keeps two people who share a name** apart when their age, phone, email or birth date differ, and flags a second value it could not place;
 - **keeps labels it doesn't know** ("فصيلة الدم: O+", "Favourite colour: green") as extra columns;
 - **fills in the age** from a date of birth, and **flags** an age that doesn't match it, impossible ages, bad emails and short phone numbers;
 - shows feminine forms where the text uses them (متزوجة، عزباء), and handles `غير متزوج` / `not married`;
@@ -102,7 +105,7 @@ key such as `married`) and only become Arabic or English text when shown or save
 
 ## Tests
 
-132 tests cover:
+168 tests cover:
 
 - accuracy: 32 hand-written texts (Arabic, English and mixed, 12 of them kept back and never tuned
   on) where every field of every person is checked, plus texts about nobody that must give no rows.

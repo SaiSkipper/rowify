@@ -13,6 +13,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
+from itertools import islice
 
 from . import fields
 from .dates import parse_date, reading_order
@@ -96,7 +97,9 @@ _TITLES = frozenset(fold(w) for w in ["dr", "mr", "mrs", "ms", "miss", "prof", "
     "دكتور", "دكتورة", "الأستاذ", "الأستاذة", "أستاذ", "أستاذة", "استاذ", "استاذة", "المهندس", "المهندسة", "م", "السيد", "السيدة",
     "الآنسة", "الحاج", "الحاجة", "الشيخ"])
 _GREETING_WORDS = frozenset(fold(w) for w in _GREETINGS)
-_NAME_REJECT = _STOP | frozenset(fold(w) for w in _GREETINGS + _NOT_NAMES) | fields.JOBS_FOLDED
+# "على" (on) and "علي" (Ali) fold to the same key: in a name, only the spelling with ى is the word "on"
+_NAME_STOP = _STOP - {fold("على")}
+_NAME_REJECT = _NAME_STOP | frozenset(fold(w) for w in _GREETINGS + _NOT_NAMES) | fields.JOBS_FOLDED
 
 _PRE = r"(?<!\w)و?"  # an Arabic trigger may carry a leading "and" (وعمري)
 _FEMININE = re.compile(_PRE + any_of(_FEMININE_HINTS) + r"(?!\w)", re.I)
@@ -171,7 +174,7 @@ def _take(rest: str, stop: frozenset[str], max_words: int, end: re.Pattern[str] 
     words: list[str] = []
     for word in rest.split():
         folded = fold(word.strip(_TRIM))
-        if not folded or folded in stop or (folded[0] == "و" and len(folded) > 2 and folded[1:] in stop):
+        if not folded or word == "على" or folded in stop or (folded[0] == "و" and len(folded) > 2 and folded[1:] in stop):
             break
         if any(ch.isdigit() for ch in word):
             break
@@ -189,7 +192,7 @@ def _valid_name(text: str, need_capitals: bool) -> str | None:
         return None
     for word in words:
         folded = fold(word)
-        if folded in _NAME_REJECT or any(ch.isdigit() for ch in word) or len(folded) < 2 and not has_latin(word):
+        if folded in _NAME_REJECT or word == "على" or any(ch.isdigit() for ch in word) or len(folded) < 2 and not has_latin(word):
             return None
         if need_capitals and has_latin(word) and not word[0].isupper():
             return None
@@ -247,7 +250,7 @@ def _free(text: str) -> _Found:
         return text[m.end():]
 
     # name
-    _search_all(_NAME, text, lambda m: _as_name(_take(after(m), _STOP, 4), False), found, "name")
+    _search_all(_NAME, text, lambda m: _as_name(_take(after(m), _NAME_STOP, 4), False), found, "name")
     _search_all([_NAME_CAPS], text, lambda m: _as_name(_take(after(m), _STOP, 4), True), found, "name")
 
     # age
@@ -257,7 +260,11 @@ def _free(text: str) -> _Found:
         value = int(m[1])
         return fields.Parsed(value) if 0 < value <= 120 else None
 
-    _search_all(_AGE, text, age, found, "age")
+    # "Ali (45) and Omar is 41": the age that comes first is the one of the person the text starts with
+    ages = [(m.start(), parsed) for pattern in _AGE for m in islice(pattern.finditer(text), 20) if (parsed := age(m))]
+    if ages:
+        at, first = min(ages, key=lambda hit: hit[0])
+        found.put("age", first, at)
 
     # birth date (within the same sentence)
     def birth(m: re.Match[str]) -> fields.Parsed | None:
@@ -281,7 +288,7 @@ def _free(text: str) -> _Found:
 
     # "أنا أحمد" is a name, "أنا مهندس" a job
     for m in _ANA.finditer(text):
-        phrase = _take(after(m), _STOP, 4)
+        phrase = _take(after(m), _NAME_STOP, 4)
         if not phrase:
             continue
         if looks_like_job(phrase.split()[0]) or looks_like_job(phrase):
@@ -373,6 +380,163 @@ def _known_place(text: str, found: _Found) -> None:
                 break
 
 
+# ------------------------------------------------------------------ relatives
+# "... and his brother Omar is 41", "وأخوه خالد عمره 20": what follows is about someone else.
+_KIN = {
+    "male": ("brother", "son", "husband", "father", "dad", "grandfather", "grandson", "uncle", "nephew", "boyfriend"),
+    "female": ("sister", "daughter", "wife", "mother", "mom", "mum", "grandmother", "granddaughter", "aunt", "niece",
+               "girlfriend"),
+    "": ("friend", "cousin", "colleague", "neighbour", "neighbor", "partner", "roommate", "child", "boss", "manager"),
+}
+_KIN_GENDER = {word: gender for gender, words in _KIN.items() for word in words}
+_KIN_EN = re.compile(
+    r"(?:[,;]?\s?\b(?:and|but|while)\s)?\b(?P<whose>my|his|her)\s(?:[a-z]+\s){0,2}?(?P<kin>" + "|".join(_KIN_GENDER) + r")\b,?\s",
+    re.I)
+_CAPITALS = r"[A-Z][\w'’\-]*(?:\s[A-Z][\w'’\-]*){0,2}"
+_KIN_NAMED = re.compile(  # "Omar is 41", "Omar, 41", "Omar (41)", "Omar, who is 41": the details are Omar's
+    _CAPITALS + r"(?=\s(?:is|was|works|aged|studies)\b|\s?,\s?(?:(?:who\s)?is\s|aged\s)?\d|\s?\(\d)")
+_KIN_UNNAMED = re.compile(r"(?:is|was|works|aged|studies)\b|\d")
+_PRONOUN = {"he": "male", "he's": "male", "his": "male", "she": "female", "she's": "female", "her": "female",
+            "i": "me", "i'm": "me", "my": "me"}
+_OWNER = {"his": "male", "her": "female", "my": "me"}
+_STOP_HERE = re.compile(r"[.!?؟](?=\s|$)")
+_KIN_AR = re.compile(r"(?<!\w)و?" + any_of([
+    "زوجها", "زوجته", "زوجي", "زوجتي", "أبوه", "أبوها", "أبي", "والده", "والدها", "والدي", "أمه", "أمها", "أمي", "والدته",
+    "والدتها", "والدتي", "أخوه", "أخوها", "أخي", "أخوي", "أخته", "أختها", "أختي", "ابنه", "ابنها", "ابني", "بنته", "بنتها",
+    "بنتي", "ابنته", "ابنتها", "ابنتي", "صديقه", "صديقها", "صديقي", "صديقته", "صديقتها", "صديقتي", "خطيبها", "خطيبته",
+    "خطيبي", "خطيبتي"]) + r"\s")
+_KIN_AR_END = re.compile(  # where a clause about an Arabic relative stops: "وهو ...", a comma, "ساكن ..."
+    r"[.!?؟](?=\s|$)|\s?[,،؛;]|\s(?=و(?:هو|هي|أنا|انا)\s)|\s(?=" + any_of(_AR["city"] + ["من"]) + r"\s)")
+_PERSONAL = frozenset({"age", "birth_date", "job", "marital_status", "phone", "email"})
+
+
+@dataclass
+class _Kin:
+    main: str  # the text without the relative
+    theirs: str  # the relative's own text, "" when they have no name
+    rest: str  # sentences after it that start with someone new
+
+
+def _describes(text: str) -> bool:
+    """Whether the text gives a personal detail, in a sentence or as a comma list."""
+    found = _free(text)
+    _segments(text, found)
+    return bool(found.values.keys() & _PERSONAL)
+
+
+def _relative(text: str) -> _Kin | None:
+    """Take the first relative with details of their own out of a text about someone else."""
+    for m in islice(_KIN_EN.finditer(text), 20):
+        rest = text[m.end():]
+        named = _KIN_NAMED.match(rest)
+        if not named and not _KIN_UNNAMED.match(rest):
+            continue  # "I live with my brother Omar": nothing said about Omar
+        owner, theirs = _OWNER[m["whose"].lower()], _KIN_GENDER[m["kin"].lower()]
+        stop = _STOP_HERE.search(rest)
+        end = stop.end() if stop else len(rest)
+        with_them = re.search(r"\bwith\s?$", text[: m.start()], re.I)
+        for cut in re.finditer(r"[,;]?\s(?:(?:and|but|while)\s)?(?=([a-z']+)\b)", rest[:end], re.I):
+            said_by = _PRONOUN.get(cut[1].lower())
+            back = said_by == owner and (owner != theirs or not named)  # "my father is 60 and I am 30"
+            if cut.start() and (back or (with_them and named and cut.start() >= named.end() and " and " in cut[0])):
+                end = cut.start()
+                break
+        clause, after = rest[:end], rest[end:]
+        if not _describes(clause):
+            continue
+        before = text[: m.start()]
+        if with_them:
+            before = re.sub(r"\s(?:lives?|living|is|am)\s?$", "", before[: with_them.start()], flags=re.I)
+        main, extra, others = [before.rstrip(" ,;")], [], ""
+        if stop and end == stop.end():
+            sentences = _SENTENCES.split(after.strip(), maxsplit=50) if after.strip() else []
+            for n, sentence in enumerate(sentences):
+                if _about_someone(sentence):
+                    others = " ".join(sentences[n:])
+                    break
+                said_by = _PRONOUN.get(sentence.split()[0].lower().strip(","))
+                (extra if said_by == theirs and theirs != owner and not _KIN_EN.match(sentence) else main).append(sentence)
+            if main[0] and len(main) > 1:
+                main[0] += "."
+        else:
+            main.append(after.strip(" ,;"))
+        return _Kin(" ".join(p for p in main if p).strip(), " ".join([clause, *extra]) if named else "", others)
+
+    for m in islice(_KIN_AR.finditer(text), 20):
+        rest = text[m.end():]
+        words = [w.strip(_TRIM) for w in rest.split()[:3]]
+        name = next((n for size in (3, 2, 1) if len(words) >= size and rest.startswith(" ".join(words[:size]))
+                     and (n := _valid_name(" ".join(words[:size]), need_capitals=True))), None)
+        stop = _STOP_HERE.search(rest)
+        limit = stop.end() if stop else len(rest)
+        end = limit
+        listed = name and rest[len(name):].lstrip().startswith((",", "،", "("))  # "أخوه خالد، 20، طالب": all of it is his
+        for cut in _KIN_AR_END.finditer(rest[:limit]):
+            if cut.start() and _describes(rest[: cut.start()]) and not (listed and cut[0].strip() in (",", "،")) and not (
+                    name and not cut[0].strip() and not rest[cut.end():].startswith("و")):  # "خالد عمره 20 من اربد"
+                end = cut.start()
+                break
+        clause = rest[:end]
+        if not _describes(clause) or (name and not _describes(clause[len(name):])):
+            continue
+        main = f"{text[: m.start()].rstrip(' ،,')} {rest[end:].strip()}".strip()
+        return _Kin(main, clause if name else "", "")
+    return None
+
+
+# ------------------------------------------------------------------ one value per line, with no labels
+def _bare_kind(text: str) -> str | None:
+    """The kind of a line that is nothing but a value: "41", "Zarqa", "teacher", "a@b.com"."""
+    text = text.strip(_TRIM)
+    if not text or len(text) > 60 or len(text.split()) > 5:
+        return None
+    if m := re.fullmatch(r"(\d{1,3})(?:\s?(?:years?(?:\sold)?|yrs?|y/?o|سنة|سنه|عام))?", text, re.I):
+        return "age" if 0 < int(m[1]) <= 120 else None
+    if _EMAIL.fullmatch(text):
+        return "email"
+    if re.fullmatch(r"\+?[\d \-().]{7,20}", text) and _as_phone(text):
+        return "phone"
+    if (_DATE_LIKE.fullmatch(text) or re.search(r"\d{4}", text)) and parse_date(text):
+        return "birth_date"
+    if fold(text) in ("ذكر", "انثي", "male", "female"):
+        return "gender"
+    if fields.MARITAL_RE.fullmatch(text):
+        return "marital_status"
+    return place_kind(text) or ("job" if _job_line(text) else None)
+
+
+def _bare_kinds(line: str) -> set[str] | None:
+    """The kinds on a line made only of bare values ("Amman, Jordan | 079..."), or None."""
+    parts = [part for part in _PARTS.split(line, maxsplit=_MAX_PARTS) if part.strip()]
+    kinds = [_bare_kind(part) or _place_in_list(part, before) for before, part in zip(["", *parts], parts, strict=False)]
+    return {k for k in kinds if k} if kinds and all(kinds) else None
+
+
+def _join_bare_lines(block: list[str]) -> list[str]:
+    """ "Omar Haddad / 41 / Zarqa", one under the other: put each person on one line, as a comma list.
+
+    Only when the whole paragraph has that shape and each name has a phone, an e-mail, or two kinds of details
+    under it, so a price list ("Tea / 2 / Coffee / 3") is not taken for people."""
+    if len(block) < 2:
+        return block
+    groups: list[tuple[list[str], set[str]]] = []
+    for raw in block:
+        line = _BULLET.sub("", raw, count=1).strip() if not raw[:1].isdigit() else raw.strip()
+        if kinds := _bare_kinds(line):
+            if not groups:
+                return block
+            groups[-1][0].append(line)
+            groups[-1][1].update(kinds)
+        elif _valid_name(line.strip(_TRIM), need_capitals=True):
+            groups.append(([line], set()))
+        else:
+            return block
+    for _, kinds in groups:
+        if not kinds & {"phone", "email"} and (len(kinds) < 2 or not kinds & {"age", "birth_date"}):
+            return block
+    return [", ".join(lines) for lines, _ in groups]
+
+
 def _job_line(line: str) -> bool:
     """A line that is only a job: "طالب جامعي", "مهندس برمجيات", "software engineer". In Arabic it starts with
     the job word itself, so "عندي سؤال عن العامل" and "الطالب طالب بحقوقه" are not one."""
@@ -413,14 +577,20 @@ def _as_phone(candidate: str) -> fields.Parsed | None:
 _MAX_PARTS = 24  # a line with more pieces than this is a list or a table row, not one description
 
 
+def _place_in_list(part: str, before: str) -> str | None:
+    """Jordan is a first name too, so in a list it is only the country right after a city: "Amman, Jordan"."""
+    return "country" if fold(part) == "jordan" and place_kind(before) == "city" else place_kind(part)
+
+
 def _segments(line: str, found: _Found) -> None:
     """ "أحمد، 25، مهندس، متزوج": short comma-separated parts that are a value on their own."""
     parts = [p.strip(_TRIM) for p in _PARTS.split(line, maxsplit=_MAX_PARTS)][:_MAX_PARTS]
     parts = [re.sub(r"^(?:و|and\s)", "", p) if len(p) > 3 else p for p in parts]
     if len([p for p in parts if p]) < 2:
         return
-    for part in parts:
+    for position, part in enumerate(parts):
         part = re.split(r"[.!?؟]\s", part, maxsplit=1)[0].strip(_TRIM)  # "a developer from Pune. Single." -> first sentence
+        part = re.sub(r"^(?:is|was|works as|working as)\s(?=an?\s)", "", part, flags=re.I)  # "Mona, 33, is a doctor"
         part = re.sub(r"^(?:an?|the)\s", "", part, flags=re.I)  # "a software developer" -> "software developer"
         if not part:
             continue
@@ -435,11 +605,12 @@ def _segments(line: str, found: _Found) -> None:
             found.put("gender", normalize("gender", part), len(line))
         elif len(part.split()) <= 3 and (status := marital_of(part)):
             found.put("marital_status", fields.Parsed(status[0], feminine=status[1]), len(line))
-        elif kind := place_kind(part):  # "Emily Chen (41), dentist, married, Boston"
+        elif kind := _place_in_list(part, parts[position - 1] if position else ""):  # "Emily Chen (41), dentist, married, Boston"
             found.put(kind, fields.Parsed(part), len(line))
         else:
             job = re.split(r"\s(?:from|in|at|based in|من|في|فى)\s", part, maxsplit=1, flags=re.I)[0]  # "developer from Pune"
-            if len(job.split()) <= 4 and looks_like_job(job):
+            is_name = position == 0 and (job.istitle() or job.isupper()) and not _job_line(job)  # "Rami Nasser" ends like "teacher"
+            if len(job.split()) <= 4 and looks_like_job(job) and not is_name and fold(job) not in _STOP:
                 found.put("job", fields.Parsed(job), len(line))
 
 
@@ -454,12 +625,15 @@ def _name_at_start(line: str, found: _Found) -> None:
         cut = m.start()
     words = line[:cut].strip(_TRIM).split()
     # "الطالبة رزان أحمد", "المهندس سامي", "Dr. Ali": a title or job in front of the name
-    while len(words) > 1 and (fold(words[0].strip(".")) in _TITLES | _GREETING_WORDS or looks_like_job(fold(words[0]).removeprefix("ال"))):
+    while len(words) > 1 and (fold(words[0].strip(".")) in _TITLES | _GREETING_WORDS or (
+            fold(words[0]).removeprefix("ال") in fields.JOBS_FOLDED)):  # on the list: "Peter" only ends like a job
         title = words.pop(0)
         if fold(title.strip(".")) not in _TITLES | _GREETING_WORDS:
             found.put("job", fields.Parsed(title.removeprefix("ال")), 0)
     while len(words) > 1 and fields.match_label(words[0]) == "name":  # "الاسم خالد حسن العمر 33"
         words.pop(0)
+    while len(words) > 1 and fold(words[-1]) in ("and", "who", "و"):  # "Lina and works as a chef"
+        words.pop()
     if name := _valid_name(" ".join(words), need_capitals=True):
         places = [fold(str(found.values[k].value)) for k in ("city", "country") if k in found.values]
         if fold(name) not in places:  # "Amman, Jordan | 079...": the place is not the person
@@ -481,6 +655,19 @@ def _someone_elses(label: str, inside: set[str]) -> bool:
     phone they would be dropped, or start a new person, as soon as there is a "Phone:" line too."""
     return inside <= {"phone", "email"} and any(
         fields.match_label(word) in ("phone", "email") for word in label.split())
+
+
+# "Contact: Rami Nasser - 079...": a heading in front of someone's details, not their name
+_HEADING = re.compile(r"^" + any_of([
+    "contact", "contact person", "contact info", "contact details", "attn", "attention", "customer", "client", "employee",
+    "candidate", "applicant", "student", "patient", "guest", "member", "participant", "person", "details", "info",
+    "جهة الاتصال", "للتواصل", "للاتصال", "التواصل", "الموظف", "الموظفة", "العميل", "العميلة", "الزبون", "المريض", "المريضة",
+    "الطالب", "الطالبة", "المتقدم", "المتقدمة", "المشترك", "المشتركة", "بيانات", "معلومات"]) + r"\s?[:：]\s?", re.I)
+
+
+def _without_heading(line: str) -> str:
+    rest = _HEADING.sub("", line, count=1)
+    return rest if rest != line and _describes(rest) else line
 
 
 def _pieces(line: str) -> list[str]:
@@ -521,18 +708,32 @@ def _parse(key: str, value: str) -> fields.Parsed | None:
 
 
 # ------------------------------------------------------------------ putting people together
+_IDENTITY = frozenset({"age", "birth_date", "phone", "email"})  # one person has one of each
+_DETAILS = frozenset({"job", "city", "marital_status", "gender", "nationality"})
+
+
 @dataclass
 class _Builder:
     people: list[Person] = field(default_factory=list)
     current: Person = field(default_factory=Person)
     lines: list[str] = field(default_factory=list)
     pending: str | None = None  # a label written alone on its line: its value is on the next line(s)
+    relatives: list[Person] = field(default_factory=list)  # named in the current person's text: rows right after them
+    side: set[int] = field(default_factory=set)  # the id() of every relative's row
 
     def flush(self) -> None:
         if self.current.values:
             self.current.source = "\n".join(self.lines)[:2000]
             self.people.append(self.current)
-        self.current, self.lines, self.pending = Person(), [], None
+        self.people += self.relatives
+        self.current, self.lines, self.pending, self.relatives = Person(), [], None, []
+
+    def _relative_row(self, text: str, relatives: int, place: int) -> None:
+        theirs = _Builder()
+        theirs.line(text, relatives)
+        theirs.flush()
+        self.relatives[place:place] = theirs.people  # in the order the text names them
+        self.side |= {id(p) for p in theirs.people} | theirs.side
 
     def set(self, key: str, parsed: fields.Parsed, overwrite: bool = True) -> None:
         person = self.current
@@ -548,6 +749,8 @@ class _Builder:
                 person.values[key] = f"{old}; {new}"
             return
         if person.has(key) and not overwrite:
+            if key in _IDENTITY and person.values[key] != parsed.value:  # never drop one without saying so
+                person.issues.setdefault(key, f"The text also says {parsed.value}")
             return
         person.values[key] = parsed.value
         if parsed.issue:
@@ -555,15 +758,27 @@ class _Builder:
         if parsed.feminine or (key == "gender" and parsed.value == "female"):
             person.feminine = True
 
-    def line(self, raw: str) -> None:
-        line = _BULLET.sub("", raw, count=1).strip()
+    def line(self, raw: str, relatives: int = 12) -> None:
+        """Read one line. relatives: how many "his brother Omar is 41" to look for, so no line can take long."""
+        line = _without_heading(_BULLET.sub("", raw, count=1).strip())
         if not line:
+            return
+        if relatives and _items(line)[0][0] is None and (kin := _relative(line)):  # not inside "Notes: his brother is 41"
+            before, place = len(self.people), len(self.relatives)
+            if kin.main:
+                self.line(kin.main, relatives - 1)
+            if kin.theirs:
+                self._relative_row(kin.theirs, relatives - 1, place if len(self.people) == before else 0)
+            if kin.main and len(self.people) == before and self.lines:
+                self.lines[-1] = raw  # the row shows the text as it was written
+            if kin.rest:
+                self.line(kin.rest, relatives - 1)
             return
         sentences = [line] if _PAIR.match(line) else _SENTENCES.split(line, maxsplit=200)
         for n, sentence in enumerate(sentences[1:], start=1):
             if _about_someone(sentence):  # "Tom is 40. Anna is 35 and works as a nurse.": a line for each of them
-                self.line(" ".join(sentences[:n]))
-                self.line(" ".join(sentences[n:]))
+                self.line(" ".join(sentences[:n]), relatives)
+                self.line(" ".join(sentences[n:]), relatives)
                 return
         items = _items(line)
         labelled = [(k, v) for k, v in items if k is not None]
@@ -587,7 +802,11 @@ class _Builder:
         # A field this person already has means the line is about the next person.
         repeats = any(self.current.has(k) for k, v in labelled if k not in MULTI and v)
         if "name" in found.values and self.current.has("name"):
-            repeats = not _same_name(str(found.values["name"].value), str(self.current.values["name"]))
+            repeats = not _same_name(str(found.values["name"].value), str(self.current.values["name"])) or (
+                self._someone_else(found))
+        elif "name" not in found.values and not labelled and not self.current.has("name"):
+            clash = self._clashes(found)  # "25, doctor" and then "30, teacher": two people nobody named
+            repeats = len(clash) > 1 and bool(clash & _IDENTITY)
         if repeats:
             self.flush()
 
@@ -601,6 +820,18 @@ class _Builder:
         for key, parsed in found.values.items():
             self.set(key, parsed, overwrite=False)
         self.lines.append(raw)
+
+    def _clashes(self, found: _Found) -> set[str]:
+        """The single-valued fields where a line contradicts the current person."""
+        return {key for key, parsed in found.values.items() if key in _IDENTITY | _DETAILS and self.current.has(key)
+                and str(self.current.values[key]).lower() != str(parsed.value).lower()}
+
+    def _someone_else(self, found: _Found) -> bool:
+        """Two people can share a name: "Sara Khalil, 27, 0791..." and "Sara Khalil, 45, 0792..."."""
+        clash = self._clashes(found)
+        name = str(found.values["name"].value)
+        full_name = len(name.split()) > 1 and fold(name) == fold(str(self.current.values["name"]))
+        return bool(clash & _IDENTITY) or len(clash) > 1 or (bool(clash) and full_name)
 
     def _continue_pending(self, line: str) -> None:
         key = self.pending
@@ -650,10 +881,10 @@ def _blocks(lines: list[str]) -> list[list[str]]:
 def _from_text(lines: list[str]) -> list[Person]:
     builder = _Builder()
     for block in _blocks(lines):
-        for line in block:
+        for line in _join_bare_lines(block):
             builder.line(line)
         builder.flush()
-    return [p for p in _merge_orphans(builder.people) if not set(p.values) <= _WEAK]
+    return [p for p in _merge_orphans(builder.people, builder.side) if not set(p.values) <= _WEAK]
 
 
 # A paragraph that only names a place or "likes" something ("The meeting is in London", "I love this
@@ -661,17 +892,21 @@ def _from_text(lines: list[str]) -> list[Person]:
 _WEAK = {"city", "country", "hobbies", "notes"}
 
 
-def _merge_orphans(people: list[Person]) -> list[Person]:
-    """A paragraph with no name ("Hobbies: chess" after a blank line) belongs to the person above it."""
+def _merge_orphans(people: list[Person], side: set[int]) -> list[Person]:
+    """A paragraph with no name ("Hobbies: chess" after a blank line) belongs to the person above it, and not to
+    a relative that person's text mentions (side)."""
     out: list[Person] = []
+    above: Person | None = None
     for person in people:
-        if out and not person.has("name") and not (set(person.values) & set(out[-1].values)):
-            out[-1].values.update(person.values)
-            out[-1].issues.update(person.issues)
-            out[-1].feminine = out[-1].feminine or person.feminine
-            out[-1].source = f"{out[-1].source}\n\n{person.source}"[:2000]
+        if above and not person.has("name") and not (set(person.values) & set(above.values)):
+            above.values.update(person.values)
+            above.issues.update(person.issues)
+            above.feminine = above.feminine or person.feminine
+            above.source = f"{above.source}\n\n{person.source}"[:2000]
         else:
             out.append(person)
+            if id(person) not in side or above is None:
+                above = person
     return out
 
 
